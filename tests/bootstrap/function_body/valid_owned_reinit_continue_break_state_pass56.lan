@@ -1,0 +1,16 @@
+has_values(values: []i32) bool:
+    return values.len() > 0
+main() i32:
+    values: []i32 = [1]
+    count: i32 = 0
+    while count < 3 && has_values(values):
+        if count == 0:
+            values = [2]
+            count = count + 1
+            continue
+        values = [3]
+        if count == 1:
+            count = count + 1
+            break
+        count = count + 1
+    return count

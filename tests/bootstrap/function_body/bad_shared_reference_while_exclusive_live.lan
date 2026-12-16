@@ -1,0 +1,11 @@
+read_ref(value: &i32) i32:
+    return 0
+
+write_ref(value: &mut i32) i32:
+    return 0
+
+main() i32:
+    value: i32 = 10
+    exclusive: &mut i32 = &mut value
+    shared: &i32 = &value
+    return read_ref(shared) + write_ref(exclusive)

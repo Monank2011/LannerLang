@@ -1,0 +1,3 @@
+comptime N = 0
+f() [N]i32:
+    return 0

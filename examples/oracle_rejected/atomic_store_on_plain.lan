@@ -1,0 +1,4 @@
+main() i32:
+    x: u64 = 0
+    x.store(1)
+    return 42

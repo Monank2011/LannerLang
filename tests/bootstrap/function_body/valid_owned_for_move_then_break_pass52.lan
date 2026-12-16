@@ -1,0 +1,9 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [9]
+    for i in 0..3:
+        consume(values)
+        break
+    return 0

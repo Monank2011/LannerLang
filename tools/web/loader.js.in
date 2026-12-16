@@ -1,0 +1,125 @@
+const utf8 = new TextDecoder("utf-8");
+const utf8Encoder = new TextEncoder();
+
+export async function loadLanner(url = new URL("@WASM_FILE@", import.meta.url), extraImports = {}) {
+    let instance = null;
+    let memory = null;
+    let heap = 0;
+    const allocations = new Map();
+    const timers = new Map();
+    const listeners = new Map();
+    let nextListenerId = 1;
+
+    const bytes = () => new Uint8Array(memory.buffer);
+    const cstr = (ptr) => {
+        if (!ptr) return "";
+        const data = bytes();
+        let end = ptr;
+        const limit = Math.min(data.length, ptr + (16 * 1024 * 1024));
+        while (end < limit && data[end] !== 0) end++;
+        return utf8.decode(data.subarray(ptr, end));
+    };
+    const alignUp = (n, a) => (n + (a - 1)) & ~(a - 1);
+    const alloc = (size, alignment = 8) => {
+        size = Math.max(1, Number(size) >>> 0);
+        alignment = Math.max(1, Number(alignment) >>> 0);
+        heap = alignUp(heap, alignment);
+        const ptr = heap;
+        const end = ptr + size;
+        const neededPages = Math.ceil(end / 65536);
+        if (neededPages > memory.buffer.byteLength / 65536) {
+            memory.grow(neededPages - memory.buffer.byteLength / 65536);
+        }
+        heap = end;
+        allocations.set(ptr, size);
+        return ptr;
+    };
+    const free = (ptr) => { allocations.delete(Number(ptr) >>> 0); };
+    const copyCString = (text) => {
+        const data = utf8Encoder.encode(String(text));
+        const ptr = alloc(data.length + 1, 1);
+        bytes().set(data, ptr);
+        bytes()[ptr + data.length] = 0;
+        return ptr;
+    };
+    const importFn = (name, fallback) => extraImports[name] ?? fallback;
+
+    const env = {
+        ...extraImports,
+        malloc: importFn("malloc", alloc),
+        realloc: importFn("realloc", (ptr, size) => {
+            const old = allocations.get(Number(ptr) >>> 0) ?? 0;
+            const next = alloc(size, 8);
+            const source = Number(ptr) >>> 0;
+            bytes().copyWithin(next, source, source + Math.min(old, Number(size) >>> 0));
+            free(ptr);
+            return next;
+        }),
+        free: importFn("free", free),
+        memset: importFn("memset", (ptr, value, size) => {
+            bytes().fill(Number(value) & 255, Number(ptr) >>> 0, (Number(ptr) + Number(size)) >>> 0);
+            return Number(ptr) >>> 0;
+        }),
+        memcpy: importFn("memcpy", (dst, src, size) => {
+            const d = Number(dst) >>> 0, s = Number(src) >>> 0, n = Number(size) >>> 0;
+            bytes().copyWithin(d, s, s + n); return d;
+        }),
+        memmove: importFn("memmove", (dst, src, size) => {
+            const d = Number(dst) >>> 0, s = Number(src) >>> 0, n = Number(size) >>> 0;
+            const tmp = bytes().slice(s, s + n); bytes().set(tmp, d); return d;
+        }),
+        memcmp: importFn("memcmp", (a, b, size) => {
+            const aa = bytes(), x = Number(a) >>> 0, y = Number(b) >>> 0, n = Number(size) >>> 0;
+            for (let i = 0; i < n; ++i) { if (aa[x+i] !== aa[y+i]) return aa[x+i] - aa[y+i]; } return 0;
+        }),
+        strlen: importFn("strlen", (ptr) => cstr(ptr).length),
+        __lanner_web_log: importFn("__lanner_web_log", (ptr) => console.log(cstr(ptr))),
+        __lanner_web_warn: importFn("__lanner_web_warn", (ptr) => console.warn(cstr(ptr))),
+        __lanner_web_error: importFn("__lanner_web_error", (ptr) => console.error(cstr(ptr))),
+        __lanner_web_now_ms: importFn("__lanner_web_now_ms", () => performance.now()),
+        __lanner_web_random: importFn("__lanner_web_random", () => Math.random()),
+        __lanner_web_set_text: importFn("__lanner_web_set_text", (selector, text) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.textContent=cstr(text); return 1; }),
+        __lanner_web_set_html: importFn("__lanner_web_set_html", (selector, html) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.innerHTML=cstr(html); return 1; }),
+        __lanner_web_set_attr: importFn("__lanner_web_set_attr", (selector, name, value) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.setAttribute(cstr(name), cstr(value)); return 1; }),
+        __lanner_web_add_class: importFn("__lanner_web_add_class", (selector, cls) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.classList.add(cstr(cls)); return 1; }),
+        __lanner_web_remove_class: importFn("__lanner_web_remove_class", (selector, cls) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.classList.remove(cstr(cls)); return 1; }),
+        __lanner_web_remove: importFn("__lanner_web_remove", (selector) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.remove(); return 1; }),
+        __lanner_web_query_count: importFn("__lanner_web_query_count", (selector) => document.querySelectorAll(cstr(selector)).length),
+        __lanner_web_focus: importFn("__lanner_web_focus", (selector) => { const e=document.querySelector(cstr(selector)); if(!e)return 0; e.focus(); return 1; }),
+        __lanner_web_set_timeout: importFn("__lanner_web_set_timeout", (callbackName, ms) => { const id = setTimeout(() => { const f=instance?.exports?.[cstr(callbackName)]; if(typeof f === "function") f(); }, Number(ms)); timers.set(id,id); return id|0; }),
+        __lanner_web_clear_timeout: importFn("__lanner_web_clear_timeout", (id) => { clearTimeout(Number(id)); timers.delete(Number(id)); }),
+        __lanner_web_request_animation_frame: importFn("__lanner_web_request_animation_frame", (callbackName) => { const id=requestAnimationFrame((t)=>{ const f=instance?.exports?.[cstr(callbackName)]; if(typeof f === "function") f(t); }); timers.set(id,id); return id|0; }),
+        __lanner_web_cancel_animation_frame: importFn("__lanner_web_cancel_animation_frame", (id) => { cancelAnimationFrame(Number(id)); timers.delete(Number(id)); }),
+        __lanner_web_queue_microtask: importFn("__lanner_web_queue_microtask", (callbackName) => { queueMicrotask(()=>{ const f=instance?.exports?.[cstr(callbackName)]; if(typeof f === "function") f(); }); return 0; }),
+        __lanner_web_add_event_listener: importFn("__lanner_web_add_event_listener", (selector, event, callbackName) => {
+            const e=document.querySelector(cstr(selector)); if(!e)return 0; const name=cstr(callbackName); const fn=()=>{ const f=instance?.exports?.[name]; if(typeof f === "function") f(); }; e.addEventListener(cstr(event),fn); const id=nextListenerId++; listeners.set(id,{e,event:cstr(event),fn}); return id;
+        }),
+        __lanner_web_remove_event_listener: importFn("__lanner_web_remove_event_listener", (id) => { const r=listeners.get(Number(id)); if(!r)return 0; r.e.removeEventListener(r.event,r.fn); listeners.delete(Number(id)); return 1; }),
+        __lanner_web_fetch_text: importFn("__lanner_web_fetch_text", (urlPtr, callbackPtr) => {
+            const urlText=cstr(urlPtr), cbName=cstr(callbackPtr);
+            fetch(urlText).then(async r => {
+                const buf=new Uint8Array(await r.arrayBuffer());
+                const ptr=alloc(buf.length+1,1); bytes().set(buf,ptr); bytes()[ptr+buf.length]=0;
+                const f=instance?.exports?.[cbName]; if(typeof f === "function") f(r.status,ptr,buf.length);
+            }).catch(() => {
+                const f=instance?.exports?.[cbName]; if(typeof f === "function") f(0,0,0);
+            });
+            return 0;
+        }),
+        __lanner_web_buffer_free: importFn("__lanner_web_buffer_free", free),
+    };
+
+    const imports = { env };
+    const response = await fetch(url);
+    let result;
+    try { result = await WebAssembly.instantiateStreaming(response, imports); }
+    catch (_) { const bytes = await (await fetch(url)).arrayBuffer(); result = await WebAssembly.instantiate(bytes, imports); }
+    instance = result.instance ?? result;
+    memory = instance.exports.memory;
+    if (!memory) throw new Error("Lanner Web module did not export linear memory");
+    const hb = instance.exports.__heap_base;
+    heap = hb && "value" in hb ? Number(hb.value) : 1024;
+    return { instance, module: result.module ?? null, memory, exports: instance.exports };
+}
+
+export const ready = loadLanner;

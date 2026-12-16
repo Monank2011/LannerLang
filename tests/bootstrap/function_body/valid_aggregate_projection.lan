@@ -1,0 +1,7 @@
+Point[x: i32, y: i32]
+main() i32:
+    p = Point[x: 20, y: 22]
+    p.x = p.y
+    a: [3]i32 = [10, 20, 12]
+    a[1] = p.x
+    return a[1]

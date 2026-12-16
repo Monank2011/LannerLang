@@ -1,0 +1,5 @@
+static mut Ready: Atomic[u64] = 0
+
+main() i32:
+    v: u64 = Ready.load(1)
+    return 42

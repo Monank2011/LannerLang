@@ -1,0 +1,9 @@
+identity(flag: bool, first: &i64, second: &i64) &i64:
+    if flag:
+        return first
+    else:
+        return second
+
+main() i32:
+    value: i64 = 9
+    return 0

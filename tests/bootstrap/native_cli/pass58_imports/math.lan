@@ -1,0 +1,4 @@
+import "leaf.lan" as leaf
+
+doubleIncrement(x: i32) i32:
+    return leaf.increment(x) * 2

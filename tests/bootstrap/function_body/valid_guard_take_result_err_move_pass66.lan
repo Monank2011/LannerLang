@@ -1,0 +1,10 @@
+extractErr() []i32:
+    result: Result[i32, []i32] = Err([21, 22])
+    take result is Err(errors) -> return errors
+    return [0]
+
+main() i32:
+    extracted: []i32 = extractErr()
+    if extracted[0] != 21 || extracted[1] != 22:
+        return 1
+    return 0

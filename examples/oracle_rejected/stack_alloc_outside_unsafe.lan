@@ -1,0 +1,4 @@
+main() i32:
+    buf: *mut u8 = null
+    buf = stackAlloc(4, 4)
+    return 42

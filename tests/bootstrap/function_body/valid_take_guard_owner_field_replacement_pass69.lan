@@ -1,0 +1,14 @@
+OwnerBox[items: []i32, count: i32]
+
+main() i32:
+    result: Result[[]i32, i32] = Ok([3, 4, 5])
+    box: OwnerBox = OwnerBox[items: [1], count: 0]
+    replaceFlag: bool = true
+    if replaceFlag:
+        box.items = [8, 9]
+    else:
+        box.items = [6]
+    take result is Ok(values) -> box.items = values
+    box.count = box.items.len() as i32
+    result = Err(0)
+    return box.count - 3

@@ -1,0 +1,4 @@
+import "../../examples/modules/counter.lan" as counter
+main() i32:
+    counter.doesNotExist()
+    return 0

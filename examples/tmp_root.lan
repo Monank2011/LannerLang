@@ -1,0 +1,3 @@
+import "tmp_dep.lan" as d
+main() i32:
+    return d.helper(0) - 1

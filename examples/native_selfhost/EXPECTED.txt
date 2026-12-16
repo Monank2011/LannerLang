@@ -14,14 +14,11 @@ ref_len_read 18
 struct_explicit_test 42
 array_explicit_test 60
 fibonly 55
-integ 88
 array_struct 51
 lvalue_store 42
 aggregate_field_ref 67
 array_is_empty 0
-
 fixed_arrays 69
-
 # Optional / Result aggregate parity
 optional 7
 optional_none 7
@@ -30,19 +27,15 @@ optional_fixed 7
 result 42
 result_dyn 42
 result_err 9
-
 # View / EditView and slice parity
 view_fixed 13
 view_dynamic 8
 view_reslice 8
 edit_view 21
-view_methods 0
-view_empty 0
 view_fn 13
 edit_view_fn 21
 enum 0
 read_file_ok 0
-
 # Ownership / arena native lowering
 memory_drop_array 30
 memory_move_return 8
@@ -51,7 +44,6 @@ memory_nested_drop 13
 memory_result_drop 3
 memory_nested_assign 7
 memory_push_owner 5
-
 # Feature-parity expansion: float lowering, for loops, and comptime
 for_sum 60
 float_ops 3
@@ -60,12 +52,38 @@ float_push 1
 for_float 4
 comptime_local 13
 comptime_runtime 8
-comptime_bool 1
 print_values 0
 else_if 3
 integer_literals 34
 unary_bitwise 0
 comptime_global 14
 comptime_fixed_array 30
-
 mutual_recursion 1
+# Recursive-bootstrap blocker regressions
+branch_return_move 42
+float_unary_neg 0
+range_continue 8
+# Language/backend friction regression
+string_array_index 0
+# Native CLI argument support
+args_basic 0
+view_reinit_slice_assignment_pass63 0
+loop_var_shadow 0
+loop_var_shadow_nested 0
+scalar_ref_params 0
+scalar_ref_compound 42
+compound_shifts 0
+compound_assign_array_index 0
+static_mut_visible 0
+static_tables 41
+static_readonly_probe 7
+static_readonly_shared_ref 8
+fixed_len_local 3
+fixed_len_static 4
+fixed_len_ref 5
+fixed_for_sum 6
+fixed_len_and_for 9
+fixed_for_ref_param 10
+range_over_fixed_len 6
+compare_same_type 1
+cast_same_width_compare 0

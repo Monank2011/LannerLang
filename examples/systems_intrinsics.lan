@@ -1,0 +1,11 @@
+main() i32:
+    machine: i32 = 0
+    unsafe:
+        raw: *mut u8 = allocAligned(16, 16)
+        memset(raw, 0, 16)
+        p: *mut u8 = raw
+        if p == null:
+            return 9
+        machine = asmI32("movl $$42, $0", "=r")
+        deallocAligned(raw)
+    return machine - 40

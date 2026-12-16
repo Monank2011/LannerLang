@@ -1,4 +1,4 @@
-# **Lanner 3.0.0 Benchmarks**
+# **Historical Lanner 3.0.0 Benchmarks**
 
 Lanner treats benchmarking as both a **performance measurement** and a **bug-finding instrument**.
 
@@ -147,4 +147,37 @@ The compute kernels (fib(40), a 100M sieve, 700x700 f64 matmul, 800M-iteration x
 
 Compile-side effect of outlining the array-growth path: the selfhost compiler (`selfhost/compiler.lan`) lowers to 80,889 LLVM IR lines instead of 88,098, and its `-O2` native build dropped from about 6.7 s to about 5.7 s.
 
-An intermediate version passed the array header *address* to the growth helper and made matmul about 2x slower because the header escaped and stopped living in registers. The shipped helper takes data/len/cap by value; the `cli_v3_outlined_array_grow` test guards the IR shape.
+An intermediate version passed the array header *address* to the growth helper and made matmul about 2x slower because the header escaped and stopped living in registers. The shipped helper takes data/len/cap by value; the `cli_v4_outlined_array_grow` test guards the IR shape.
+
+
+---
+
+## **Lanner 4.0.0 (hardened-v14) against C++, Rust and Zig**
+
+Five kernels, each written in all four languages with the same algorithm and the same checksum.
+The kernel sources and harness are distributed separately from this release. Every binary printed the same checksum in every run.
+
+Method: median of five wall-clock runs, including process start. Lanner is built with clang 18.1.3 (`-superfast`,
+and the default `-fast` profile). C++ is built with clang++ 18.1.3 (`-O3 -march=native`). Rust is built with
+rustc 1.75.0 (`-C opt-level=3 -C target-cpu=native`). Zig is built with 0.17.1 (`ReleaseFast -mcpu=native -lc`).
+
+| Kernel | C++ clang -O3 | Rust -O3 | Zig ReleaseFast | Lanner -superfast | Lanner default |
+|---|---:|---:|---:|---:|---:|
+| loop_sum | 0.273 s (1.00x) | 0.288 s (1.05x) | 0.272 s (1.00x) | 0.266 s (0.98x) | 0.277 s (1.02x) |
+| fib | 0.120 s (1.00x) | 0.122 s (1.02x) | 0.120 s (1.00x) | 0.111 s (0.93x) | 0.118 s (0.98x) |
+| sieve | 0.291 s (1.00x) | 0.322 s (1.10x) | 0.288 s (0.99x) | 0.287 s (0.98x) | 0.320 s (1.10x) |
+| matmul | 0.022 s (1.00x) | 0.025 s (1.11x) | 0.028 s (1.26x) | 0.015 s (0.65x) | 0.020 s (0.92x) |
+| push_sum | 1.039 s (1.00x) | 0.427 s (0.41x) | 0.484 s (0.47x) | 0.401 s (0.39x) | 0.439 s (0.42x) |
+
+Ratios are relative to C++. Lower is faster.
+
+What the numbers support:
+
+- On `loop_sum`, `fib` and `sieve` all five builds are within a few percent of each other, which is inside run-to-run noise.
+- On `matmul`, Lanner ran 0.65 times the C++ time under `-superfast`. The runs are only 15 to 28 ms, so treat this as a signal to investigate, not a settled ranking.
+- On `push_sum`, Lanner, Rust and Zig were 2.1 to 2.6 times faster than C++. Its growth pattern is the same in all four, so this needs a closer look at what `std::vector` does here. It is not yet explained.
+
+What they do not support:
+
+- A general claim that Lanner is faster than C++, Rust or Zig. These are five kernels with no I/O, threads, strings or SIMD-specific code.
+- A safety-cost comparison. Lanner and Rust keep bounds checks on indexing, while C++ `operator[]` and Zig `ReleaseFast` do not, so the two indexing-heavy kernels are not like-for-like on that axis.

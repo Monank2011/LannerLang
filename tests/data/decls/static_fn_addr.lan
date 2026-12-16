@@ -1,0 +1,3 @@
+fn42() i32:
+    return 42
+static F: fn()i32 = fn42

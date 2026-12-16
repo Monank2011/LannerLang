@@ -1,0 +1,7 @@
+static A: i32 = -(1 + 2) * ~3
+static B: [3]u8 = [1, 2, 3]
+static C: string = "hi"
+static D: i64 = 5 as i64
+P[x: i32, y: i32]
+static E: P = P[x: 1, y: 2]
+static G: i32? = null

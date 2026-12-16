@@ -1,0 +1,5 @@
+main() i32:
+    values: [4]i32 = [1, 2, 3, 4]
+    left: View[i32] = values[0:3]
+    right: View[i32] = values[1:4]
+    return left[0] + right[0] - 3

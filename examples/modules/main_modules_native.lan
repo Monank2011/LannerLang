@@ -1,0 +1,7 @@
+import "counter.lan" as counter
+
+main() i32:
+    c: counter.Counter = counter.make(3)
+    counter.bump(&mut c, counter.Mode.Up)
+    counter.size(&c) != 3 -> return 1
+    return 0

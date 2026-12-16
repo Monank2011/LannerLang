@@ -1,0 +1,4 @@
+main() i32:
+    s: Socket = Net.udpOpen()
+    n: isize = Net.recv(s, 7, 1)
+    return 42

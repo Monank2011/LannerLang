@@ -1,0 +1,9 @@
+forward(values: View[i32]) View[i32]:
+    return values
+
+main() i32:
+    values: [1]i32 = [10]
+    view: View[i32] = values[:]
+    returned: View[i32] = forward(view)
+    printInt(returned[0] as i64)
+    return returned[0] - 10

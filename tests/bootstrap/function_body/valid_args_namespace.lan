@@ -1,0 +1,4 @@
+main() i32:
+    c: usize = Args.count()
+    s: string = Args.at(0)
+    return 0

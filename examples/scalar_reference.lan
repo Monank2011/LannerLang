@@ -1,0 +1,8 @@
+static WORDS: [4]u64 = [1, 2, 4, 8]
+
+main() i32:
+    p: &u64 = &WORDS[2]
+    q: &u64 = &WORDS[3]
+    x: u64 = p
+    y: u64 = q
+    return (x + y) as i32

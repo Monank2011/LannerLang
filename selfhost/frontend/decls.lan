@@ -1,0 +1,479 @@
+# Lanner 4.0.0 self-hosted frontend: typechecker, declaration level.
+# A faithful port of TypeChecker::registerTopLevel and everything it calls (validateType,
+# checkStructDecl, checkEnumDecl, checkFunctionSignature, checkStaticDecl up to its initializer
+# type check, isStaticConstantExpr) from src/sema/typechecker.cpp. Messages are byte-identical.
+# Differential-tested through `lanner FILE --dump-decls`.
+#
+# The C++ keeps structs/enums/functions/statics in std::map<std::string, ...>, so the first
+# error depends on name-sorted order, not source order; the registry lists are sorted the same way.
+import "parser.lan"
+import "text.lan"
+import "comptime.lan"
+
+# Declaration node ids per kind, in registration order until sortRegistry runs.
+Registry[structs: []i32, enums: []i32, functions: []i32, statics: []i32]
+
+newRegistry() Registry:
+    return Registry[structs: []i32, enums: []i32, functions: []i32, statics: []i32]
+
+# ---- names ---------------------------------------------------------------------------------------
+
+# std::string operator<: bytewise, shorter prefix first.
+strLess(ps: &mut Parser, a: i32, b: i32) bool:
+    la: usize = ps.strLen[a as usize]
+    lb: usize = ps.strLen[b as usize]
+    oa: usize = ps.strOff[a as usize]
+    ob: usize = ps.strOff[b as usize]
+    n: usize = la
+    if lb < n:
+        n = lb
+    for k in 0..n:
+        ca: u8 = ps.strBytes[oa + k]
+        cb: u8 = ps.strBytes[ob + k]
+        if ca != cb:
+            return ca < cb
+    return la < lb
+
+# True when a declaration in `list` is called `name` (the C++ `map.count(name) != 0`).
+inList(ps: &mut Parser, list: &[]i32, name: i32) bool:
+    for k in 0..list.len():
+        if strEq(ps, ps.nodes[list[k] as usize].s0, name):
+            return true
+    return false
+
+sortByName(ps: &mut Parser, xs: &mut []i32):
+    for i in 1..xs.len():
+        cur: i32 = xs[i]
+        j: usize = i
+        while j > 0 && strLess(ps, ps.nodes[cur as usize].s0, ps.nodes[xs[j - 1] as usize].s0):
+            xs[j] = xs[j - 1]
+            j = j - 1
+        xs[j] = cur
+
+# isIntName: isize / usize / i<digits> / u<digits>.
+sidIsInt(ps: &mut Parser, sid: i32) bool:
+    if strIs(ps, sid, "isize") || strIs(ps, sid, "usize"):
+        return true
+    size: usize = ps.strLen[sid as usize]
+    if size <= 1:
+        return false
+    off: usize = ps.strOff[sid as usize]
+    first: u8 = ps.strBytes[off]
+    if first != 105 && first != 117:
+        return false
+    for k in 1..size:
+        c: u8 = ps.strBytes[off + k]
+        if c < 48 || c > 57:
+            return false
+    return true
+
+# TypeChecker::primitiveTypes.
+isPrimitiveName(ps: &mut Parser, s: i32) bool:
+    if strIs(ps, s, "void") || strIs(ps, s, "bool") || strIs(ps, s, "string"):
+        return true
+    if strIs(ps, s, "i8") || strIs(ps, s, "i16") || strIs(ps, s, "i32") || strIs(ps, s, "i64") || strIs(ps, s, "i128") || strIs(ps, s, "isize"):
+        return true
+    if strIs(ps, s, "u8") || strIs(ps, s, "u16") || strIs(ps, s, "u32") || strIs(ps, s, "u64") || strIs(ps, s, "u128") || strIs(ps, s, "usize"):
+        return true
+    if strIs(ps, s, "f32") || strIs(ps, s, "f64") || strIs(ps, s, "Arena") || strIs(ps, s, "View") || strIs(ps, s, "EditView") || strIs(ps, s, "Atomic"):
+        return true
+    if strIs(ps, s, "Thread") || strIs(ps, s, "Socket") || strIs(ps, s, "Poller") || strIs(ps, s, "Mutex") || strIs(ps, s, "RwLock") || strIs(ps, s, "Condvar"):
+        return true
+    if strIs(ps, s, "Semaphore") || strIs(ps, s, "Process") || strIs(ps, s, "Buffer") || strIs(ps, s, "Tensor") || strIs(ps, s, "GradTape"):
+        return true
+    if strIs(ps, s, "GameWindow") || strIs(ps, s, "GameRenderer") || strIs(ps, s, "GameTexture") || strIs(ps, s, "GameAudio") || strIs(ps, s, "Regex"):
+        return true
+    return isVectorName(ps, s)
+
+# The SIMD vector type names (TypeChecker::isVector, without the shape checks).
+isVectorName(ps: &mut Parser, s: i32) bool:
+    if strIs(ps, s, "v128") || strIs(ps, s, "v256") || strIs(ps, s, "v512"):
+        return true
+    if strIs(ps, s, "i8x16") || strIs(ps, s, "i16x8") || strIs(ps, s, "i32x4"):
+        return true
+    if strIs(ps, s, "i8x32") || strIs(ps, s, "i16x16") || strIs(ps, s, "i32x8"):
+        return true
+    return strIs(ps, s, "i8x64") || strIs(ps, s, "i16x32") || strIs(ps, s, "i32x16")
+
+genericCount(ps: &mut Parser, n: usize) i32:
+    count: i32 = 0
+    cur: i32 = ps.nodes[n].b
+    while cur >= 0:
+        count = count + 1
+        cur = ps.nodes[cur as usize].next
+    return count
+
+# TypeChecker::isInteger on a type node.
+typeIsInteger(ps: &mut Parser, id: i32) bool:
+    n: usize = id as usize
+    flags: i32 = ps.nodes[n].flags
+    if (flags & 1) != 0 || (flags & 4) != 0 || (flags & 2) != 0:
+        return false
+    return sidIsInt(ps, ps.nodes[n].s0)
+
+# ---- diagnostics ---------------------------------------------------------------------------------
+
+msgSid(ev: &mut Evaluator, ps: &mut Parser, sid: i32):
+    if sid >= 0:
+        textRange(&mut ev.msg, &ps.strBytes, ps.strOff[sid as usize], ps.strLen[sid as usize])
+
+msgAtLine(ev: &mut Evaluator, line: i32):
+    textStr(&mut ev.msg, " at line ")
+    textInt(&mut ev.msg, line as i64)
+
+# "<name><rest> at line N" (the name is not quoted).
+failName(ev: &mut Evaluator, ps: &mut Parser, sid: i32, rest: string, line: i32):
+    if ev.failed:
+        return
+    ev.failed = true
+    msgSid(ev, ps, sid)
+    textStr(&mut ev.msg, rest)
+    msgAtLine(ev, line)
+
+# ---- validateType ---------------------------------------------------------------------------------
+
+# TypeChecker::validateType. Also resolves a comptime `[N]T` size into the node (flag 64 + num).
+validateType(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, id: i32, line: i32):
+    if ev.failed:
+        return
+    if id < 0 || ps.nodes[id as usize].s0 < 0 || ps.strLen[ps.nodes[id as usize].s0 as usize] == 0:
+        failPlain(ev, "Invalid type", line, false)
+        return
+    n: usize = id as usize
+    flags: i32 = ps.nodes[n].flags
+    name: i32 = ps.nodes[n].s0
+    isArr: bool = (flags & 1) != 0
+    isOpt: bool = (flags & 2) != 0
+    isRef: bool = (flags & 4) != 0
+    isRaw: bool = (flags & 16) != 0
+    if isRaw && (isArr || isOpt || isRef):
+        failPlain(ev, "raw pointer type cannot also be an array, optional, or reference", line, false)
+        return
+    if isOpt && strIs(ps, name, "void"):
+        failPlain(ev, "void cannot be optional", line, false)
+        return
+    if isArr && strIs(ps, name, "void"):
+        failPlain(ev, "void cannot be an array element type", line, false)
+        return
+
+    if (flags & 64) == 0 && ps.nodes[n].a >= 0:
+        value: CValue = evalExpr(ps, ev, ps.nodes[n].a)
+        if ev.failed:
+            return
+        if value.tag != CV_INT:
+            failPlain(ev, "fixed array size must be an integer comptime expression", line, false)
+            return
+        if value.i <= 0:
+            failPlain(ev, "fixed arrays must have a positive size", line, false)
+            return
+        ps.nodes[n].num = value.i
+        flags = flags | 64
+        ps.nodes[n].flags = flags
+        ps.nodes[n].a = -1
+    if (flags & 64) != 0 && ps.nodes[n].num == 0:
+        failPlain(ev, "fixed arrays must have a positive size", line, false)
+        return
+
+    gcount: i32 = genericCount(ps, n)
+    if strIs(ps, name, "fn"):
+        if gcount == 0:
+            failPlain(ev, "function-pointer type requires a return type", line, false)
+            return
+        fcur: i32 = ps.nodes[n].b
+        while fcur >= 0 && !ev.failed:
+            validateType(ps, ev, reg, fcur, line)
+            fcur = ps.nodes[fcur as usize].next
+        return
+
+    isResultName: bool = strIs(ps, name, "Result")
+    isViewLike: bool = strIs(ps, name, "View") || strIs(ps, name, "EditView") || strIs(ps, name, "Atomic")
+    isVec: bool = isVectorName(ps, name)
+    known: bool = isPrimitiveName(ps, name) || inList(ps, &reg.structs, name) || inList(ps, &reg.enums, name)
+    if !isResultName && !known:
+        failQuoted(ev, ps, "Unknown type ", name, " at line ", line, "")
+        return
+    if isResultName && gcount != 2:
+        failPlain(ev, "Result requires exactly two type arguments", line, false)
+        return
+    if isViewLike && gcount != 1:
+        failName(ev, ps, name, " requires exactly one type argument", line)
+        return
+    if strIs(ps, name, "Atomic") && gcount > 0 && !typeIsInteger(ps, ps.nodes[n].b):
+        failPlain(ev, "Atomic currently supports integer payloads only", line, false)
+        return
+    if isVec && gcount > 0:
+        failName(ev, ps, name, " does not accept generic arguments", line)
+        return
+    if !isResultName && !isViewLike && !isVec && gcount > 0:
+        failQuoted(ev, ps, "Type ", name, " does not accept generic arguments at line ", line, "")
+        return
+    gcur: i32 = ps.nodes[n].b
+    while gcur >= 0 && !ev.failed:
+        validateType(ps, ev, reg, gcur, line)
+        gcur = ps.nodes[gcur as usize].next
+
+# ---- declarations ---------------------------------------------------------------------------------
+
+checkStructDecl(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, st: i32):
+    sline: i32 = ps.nodes[st as usize].line
+    fcur: i32 = ps.nodes[st as usize].b
+    while fcur >= 0 && !ev.failed:
+        prev: i32 = ps.nodes[st as usize].b
+        while prev != fcur:
+            if strEq(ps, ps.nodes[prev as usize].s0, ps.nodes[fcur as usize].s0):
+                ev.failed = true
+                textStr(&mut ev.msg, "Duplicate field '")
+                msgSid(ev, ps, ps.nodes[fcur as usize].s0)
+                textStr(&mut ev.msg, "' in struct '")
+                msgSid(ev, ps, ps.nodes[st as usize].s0)
+                textByte(&mut ev.msg, 39)
+                msgAtLine(ev, sline)
+                return
+            prev = ps.nodes[prev as usize].next
+        validateType(ps, ev, reg, ps.nodes[fcur as usize].a, sline)
+        fcur = ps.nodes[fcur as usize].next
+
+checkEnumDecl(ps: &mut Parser, ev: &mut Evaluator, en: i32):
+    eline: i32 = ps.nodes[en as usize].line
+    vcur: i32 = ps.nodes[en as usize].b
+    while vcur >= 0 && !ev.failed:
+        prev: i32 = ps.nodes[en as usize].b
+        while prev != vcur:
+            if strEq(ps, ps.nodes[prev as usize].s0, ps.nodes[vcur as usize].s0):
+                ev.failed = true
+                textStr(&mut ev.msg, "Duplicate enum variant '")
+                msgSid(ev, ps, ps.nodes[en as usize].s0)
+                textByte(&mut ev.msg, 46)
+                msgSid(ev, ps, ps.nodes[vcur as usize].s0)
+                textByte(&mut ev.msg, 39)
+                msgAtLine(ev, eline)
+                return
+            prev = ps.nodes[prev as usize].next
+        prev = ps.nodes[en as usize].b
+        while prev != vcur:
+            if ps.nodes[prev as usize].num == ps.nodes[vcur as usize].num:
+                ev.failed = true
+                textStr(&mut ev.msg, "Duplicate enum value ")
+                textInt(&mut ev.msg, ps.nodes[vcur as usize].num)
+                textStr(&mut ev.msg, " in enum '")
+                msgSid(ev, ps, ps.nodes[en as usize].s0)
+                textByte(&mut ev.msg, 39)
+                msgAtLine(ev, eline)
+                return
+            prev = ps.nodes[prev as usize].next
+        vcur = ps.nodes[vcur as usize].next
+
+# TypeChecker::isExternAbiType: raw pointers, fn, string and the scalar numeric types.
+isExternAbiType(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    n: usize = id as usize
+    flags: i32 = ps.nodes[n].flags
+    if (flags & 1) != 0 || (flags & 2) != 0 || (flags & 4) != 0:
+        return false
+    if (flags & 16) != 0:
+        return true
+    name: i32 = ps.nodes[n].s0
+    if strIs(ps, name, "fn") || strIs(ps, name, "string") || strIs(ps, name, "void") || strIs(ps, name, "bool"):
+        return true
+    if strIs(ps, name, "f32") || strIs(ps, name, "f64"):
+        return true
+    if strIs(ps, name, "i8") || strIs(ps, name, "i16") || strIs(ps, name, "i32") || strIs(ps, name, "i64") || strIs(ps, name, "i128") || strIs(ps, name, "isize"):
+        return true
+    return strIs(ps, name, "u8") || strIs(ps, name, "u16") || strIs(ps, name, "u32") || strIs(ps, name, "u64") || strIs(ps, name, "u128") || strIs(ps, name, "usize")
+
+checkFunctionSignature(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, fd: i32):
+    fline: i32 = ps.nodes[fd as usize].line
+    isExtern: bool = (ps.nodes[fd as usize].flags & 1) != 0
+    validateType(ps, ev, reg, ps.nodes[fd as usize].a, fline)
+    pcur: i32 = ps.nodes[fd as usize].b
+    while pcur >= 0 && !ev.failed:
+        prev: i32 = ps.nodes[fd as usize].b
+        while prev != pcur:
+            if strEq(ps, ps.nodes[prev as usize].s0, ps.nodes[pcur as usize].s0):
+                ev.failed = true
+                textStr(&mut ev.msg, "Duplicate parameter '")
+                msgSid(ev, ps, ps.nodes[pcur as usize].s0)
+                textStr(&mut ev.msg, "' in function '")
+                msgSid(ev, ps, ps.nodes[fd as usize].s0)
+                textByte(&mut ev.msg, 39)
+                msgAtLine(ev, fline)
+                return
+            prev = ps.nodes[prev as usize].next
+        validateType(ps, ev, reg, ps.nodes[pcur as usize].a, fline)
+        if ev.failed:
+            return
+        if isExtern && !isExternAbiType(ps, ps.nodes[pcur as usize].a):
+            ev.failed = true
+            textStr(&mut ev.msg, "extern function '")
+            msgSid(ev, ps, ps.nodes[fd as usize].s0)
+            textStr(&mut ev.msg, "' uses an unsupported by-value ABI type in parameter '")
+            msgSid(ev, ps, ps.nodes[pcur as usize].s0)
+            textStr(&mut ev.msg, "'; pass aggregates through raw pointers or an explicit C wrapper")
+            return
+        pcur = ps.nodes[pcur as usize].next
+    if ev.failed:
+        return
+    if isExtern && !isExternAbiType(ps, ps.nodes[fd as usize].a):
+        ev.failed = true
+        textStr(&mut ev.msg, "extern function '")
+        msgSid(ev, ps, ps.nodes[fd as usize].s0)
+        textStr(&mut ev.msg, "' uses an unsupported by-value ABI return type; return through a raw pointer or an explicit C wrapper")
+
+# TypeChecker::isStaticConstantExpr.
+isStaticConstantExpr(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    if kind == NK_IntLit || kind == NK_FloatLit || kind == NK_StringLit || kind == NK_BoolLit:
+        return true
+    if kind == NK_UnaryOp:
+        op: i32 = ps.nodes[n].s1
+        if strIs(ps, op, "+") || strIs(ps, op, "-") || strIs(ps, op, "~") || strIs(ps, op, "!"):
+            return isStaticConstantExpr(ps, ps.nodes[n].h)
+        return false
+    if kind == NK_BinaryOp:
+        return isStaticConstantExpr(ps, ps.nodes[n].b) && isStaticConstantExpr(ps, ps.nodes[n].c)
+    if kind == NK_ArrayLit:
+        acur: i32 = ps.nodes[n].e
+        while acur >= 0:
+            if !isStaticConstantExpr(ps, acur):
+                return false
+            acur = ps.nodes[acur as usize].next
+        return true
+    if kind == NK_StructLit:
+        fcur: i32 = ps.nodes[n].g
+        while fcur >= 0:
+            if !isStaticConstantExpr(ps, ps.nodes[fcur as usize].a):
+                return false
+            fcur = ps.nodes[fcur as usize].next
+        return true
+    if kind == NK_NoneLit:
+        return strIs(ps, ps.nodes[n].s0, "null")
+    if kind == NK_Cast:
+        return isStaticConstantExpr(ps, ps.nodes[n].h)
+    return false
+
+# Lanner 4.1: integer type names accepted for zero-initialized statics.
+isIntTypeName(ps: &mut Parser, sid: i32) bool:
+    if strIs(ps, sid, "u8") || strIs(ps, sid, "u16") || strIs(ps, sid, "u32") || strIs(ps, sid, "u64"):
+        return true
+    if strIs(ps, sid, "i8") || strIs(ps, sid, "i16") || strIs(ps, sid, "i32") || strIs(ps, sid, "i64"):
+        return true
+    return strIs(ps, sid, "usize")
+
+# Lanner 4.1: a static with no initializer is allowed only for `static mut` of
+# an integer scalar or a fixed-size array of integers. Native codegen emits
+# zeroinitializer storage in .bss for it, which every thread of the process
+# shares (the large shared tables LazySMP needs; previously those required a
+# linked C object).
+staticAllowsZeroInit(ps: &mut Parser, st: i32) bool:
+    if (ps.nodes[st as usize].flags & 1) == 0:
+        return false
+    if (ps.nodes[st as usize].flags & 2) != 0:
+        return false
+    tn: i32 = ps.nodes[st as usize].a
+    if tn < 0:
+        return false
+    ntn: usize = tn as usize
+    # reject reference / pointer / fn / optional / slice wrappers
+    if (ps.nodes[ntn].flags & 62) != 0:
+        return false
+    if (ps.nodes[ntn].flags & 1) == 0:
+        return isIntTypeName(ps, ps.nodes[ntn].s0)
+    return (ps.nodes[ntn].flags & 64) != 0 && isIntTypeName(ps, ps.nodes[ntn].s0)
+
+# TypeChecker::checkStaticDecl without the initializer type check (that needs expression checking).
+checkStaticDecl(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, st: i32):
+    sline: i32 = ps.nodes[st as usize].line
+    validateType(ps, ev, reg, ps.nodes[st as usize].a, sline)
+    if ev.failed:
+        return
+    if (ps.nodes[st as usize].flags & 4) == 0:
+        value: i32 = ps.nodes[st as usize].c
+        functionAddress: bool = false
+        if value >= 0 && ps.nodes[value as usize].kind == NK_Identifier:
+            functionAddress = inList(ps, &reg.functions, ps.nodes[value as usize].s0) && strIs(ps, ps.nodes[ps.nodes[st as usize].a as usize].s0, "fn")
+        if value < 0:
+            # Lanner 4.1: initializer-less static (zero-filled .bss storage)
+            if !staticAllowsZeroInit(ps, st):
+                ev.failed = true
+                textStr(&mut ev.msg, "static '")
+                msgSid(ev, ps, ps.nodes[st as usize].s0)
+                textStr(&mut ev.msg, "' without an initializer must be a mutable integer scalar or fixed-size integer array (zero-initialized)")
+                msgAtLine(ev, sline)
+                return
+        elif !isStaticConstantExpr(ps, value) && !functionAddress:
+            ev.failed = true
+            textStr(&mut ev.msg, "static '")
+            msgSid(ev, ps, ps.nodes[st as usize].s0)
+            textStr(&mut ev.msg, "' must use a compile-time constant initializer")
+            msgAtLine(ev, sline)
+            return
+    # symbols.declare: a static may not reuse a comptime global's name.
+    name: i32 = ps.nodes[st as usize].s0
+    for k in 0..ev.names.len():
+        if strEq(ps, ev.names[k], name):
+            failQuoted(ev, ps, "Redeclaration of ", name, " in the same scope (line ", sline, ")")
+            return
+    ev.others.push(name)
+
+# ---- registerTopLevel -----------------------------------------------------------------------------
+
+registerTopLevel(ps: &mut Parser, ev: &mut Evaluator, reg: &mut Registry, root: usize):
+    cur: i32 = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        kind: i32 = ps.nodes[cur as usize].kind
+        if kind == NK_DeclFunction || kind == NK_DeclStruct || kind == NK_DeclEnum || kind == NK_DeclStatic:
+            name: i32 = ps.nodes[cur as usize].s0
+            if inList(ps, &reg.functions, name) || inList(ps, &reg.structs, name) || inList(ps, &reg.enums, name) || inList(ps, &reg.statics, name):
+                failQuoted(ev, ps, "Duplicate top-level name ", name, " at line ", ps.nodes[cur as usize].line, "")
+                return
+            if kind == NK_DeclFunction:
+                reg.functions.push(cur)
+            elif kind == NK_DeclStruct:
+                reg.structs.push(cur)
+            elif kind == NK_DeclEnum:
+                reg.enums.push(cur)
+            else:
+                reg.statics.push(cur)
+        cur = ps.nodes[cur as usize].next
+
+    sortByName(ps, &mut reg.structs)
+    sortByName(ps, &mut reg.enums)
+    sortByName(ps, &mut reg.functions)
+    sortByName(ps, &mut reg.statics)
+
+    for k in 0..reg.structs.len():
+        if ev.failed:
+            return
+        did: i32 = reg.structs[k]
+        checkStructDecl(ps, ev, reg, did)
+    for k in 0..reg.enums.len():
+        if ev.failed:
+            return
+        did: i32 = reg.enums[k]
+        checkEnumDecl(ps, ev, did)
+    for k in 0..reg.functions.len():
+        if ev.failed:
+            return
+        did: i32 = reg.functions[k]
+        checkFunctionSignature(ps, ev, reg, did)
+    for k in 0..reg.statics.len():
+        if ev.failed:
+            return
+        did: i32 = reg.statics[k]
+        checkStaticDecl(ps, ev, reg, did)
+
+# TypeChecker::checkDeclarations: comptime globals first, then the top-level registry checks.
+checkDeclarations(ps: &mut Parser, ev: &mut Evaluator, reg: &mut Registry):
+    root: usize = ps.root as usize
+    cur: i32 = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        if ps.nodes[cur as usize].kind == NK_DeclComptime:
+            evalAndDeclare(ps, ev, ps.nodes[cur as usize].a)
+        cur = ps.nodes[cur as usize].next
+    if ev.failed:
+        return
+    registerTopLevel(ps, ev, reg, root)

@@ -1,0 +1,1 @@
+static Wrong: i64 = (3 as i32) * (4 as i64)

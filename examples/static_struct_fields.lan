@@ -1,0 +1,8 @@
+# A static struct of 64-bit integer fields, read field by field: 1 + 41 = 42. The static's struct
+# type is defined ahead of its global, because LLVM needs the definition before an initializer uses it.
+Pair[a: i64, b: i64]
+
+static pr: Pair = Pair[a: 1, b: 41]
+
+main() i32:
+    return (pr.a + pr.b) as i32

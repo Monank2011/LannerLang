@@ -1,0 +1,4 @@
+main() i32:
+    value: i32 = 7
+    value is Ok(payload) -> return payload
+    return 0

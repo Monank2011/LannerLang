@@ -1,0 +1,3 @@
+main() i32:
+    e: bool = Clock.expired(true)
+    return 42

@@ -1,0 +1,4 @@
+main() i32:
+    while "yes":
+        return 42
+    return 0

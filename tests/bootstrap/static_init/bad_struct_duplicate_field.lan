@@ -1,0 +1,2 @@
+Pair[x: i32, y: i32]
+static Wrong: Pair = Pair[x: 1, x: 2, y: 3]

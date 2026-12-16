@@ -17,18 +17,11 @@ enum class BuildMode {
     GenerateGameProject
 };
 
-enum class BackendKind {
-    Auto,
-    LLVM,
-    HIR
-};
-
 struct CompilerOptions {
     BuildMode mode = BuildMode::BuildExecutable;
     std::string inputPath;
     std::string outputPath;
     int optimizationLevel = 2;
-    BackendKind backend = BackendKind::Auto;
     std::vector<std::string> linkArgs;
     std::string targetTriple;
     std::string sysroot;
@@ -36,7 +29,7 @@ struct CompilerOptions {
     std::string linkerScript;
     std::string cpu;
     bool native = false;
-    bool keepSymbols = false;   // Lanner 3.0.0: disable whole-program internal linkage
+    bool keepSymbols = false;   // Lanner 4.0.0: disable whole-program internal linkage
     std::string features;
     std::string entryPoint;
     std::vector<std::string> runArgs;
@@ -58,15 +51,16 @@ struct CompilerOptions {
 class CompilerDriver {
 public:
     int run(const CompilerOptions& options);
+    // Flattened source of a module graph (imports included, `as` namespaces resolved).
+    static std::string loadModuleSource(const std::string& path);
 
 private:
     static std::string readFile(const std::string& path);
-    static std::string loadModuleSource(const std::string& path);
     static std::string quoteShellArg(const std::string& value);
     static std::string defaultOutputPath(const std::string& inputPath);
     static std::string makeTemporaryPath(const std::string& inputPath);
     static bool hasMain(const Program& program);
-    static std::string generateLLVM(const Program& program, BackendKind backend, int optimizationLevel, BackendKind& usedBackend, bool includeRuntime, const std::string& targetTriple, bool internalizeFunctions = false);
+    static std::string generateLLVM(const Program& program, bool includeRuntime, const std::string& targetTriple, bool internalizeFunctions = false);
     static int invokeClang(const std::vector<std::string>& args);
     static bool writeTextFile(const std::string& path, const std::string& text);
     static int generateAndroidProject(const CompilerOptions& options, const std::string& source);

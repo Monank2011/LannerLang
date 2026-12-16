@@ -1,0 +1,11 @@
+Leaf[data: []i32, arena: Arena, marker: i32]
+Inner[leaf: Leaf, sibling: Arena, code: i32]
+Outer[inner: Inner, tail: Arena, tag: i32]
+
+consume(value: Inner) void:
+    return
+
+main() i32:
+    owner = Outer[inner: Inner[leaf: Leaf[data: [1, 2, 3], arena: Arena.create(32), marker: 17], sibling: Arena.create(64), code: 23], tail: Arena.create(128), tag: 31]
+    consume(owner.inner)
+    trap()

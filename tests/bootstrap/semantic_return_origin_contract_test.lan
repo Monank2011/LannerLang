@@ -1,0 +1,88 @@
+# Pass 24: prove a reference-return origin only for a direct and consistent parameter return.
+import "../../selfhost/frontend/parser.lan"
+import "../../selfhost/frontend/lexer.lan" as lex
+import "../../selfhost/frontend/diag.lan"
+import "../../selfhost/frontend/comptime.lan"
+import "../../selfhost/frontend/decls.lan"
+import "../../selfhost/frontend/exprcheck.lan"
+import "../../selfhost/frontend/bodycheck.lan"
+import "../../selfhost/backend/interface.lan"
+import "../../selfhost/backend/typed_ast.lan"
+import "../../selfhost/backend/semantic_model.lan"
+import "../../selfhost/backend/semantic_handoff.lan"
+
+failReturnOrigin(message: string) i32:
+    writeRaw("FAIL return-origin contract: ")
+    writeRaw(message)
+    writeByteRaw(10)
+    return 1
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    expected: string = getEnv("LANNER_RETURN_ORIGIN_EXPECTED")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if !ev.failed:
+        checkStaticInitializerTypes(&mut ps, &mut ev, &reg)
+    if !ev.failed:
+        checkSimpleFunctionBodies(&mut ps, &mut ev, &reg)
+    if ev.failed:
+        # Pass 59 proves that different borrowed formals returned from different branches are a
+        # frontend semantic rejection, matching the production checker. Keep that expectation
+        # distinct from a body that reaches the handoff but receives no return-origin contract.
+        if expected.equals("reject-frontend"):
+            return 0
+        return failReturnOrigin("fixture rejected before semantic handoff")
+    if expected.equals("reject-frontend"):
+        return failReturnOrigin("mixed-origin function unexpectedly passed frontend checks")
+    table: BackendTypeTable = buildBackendTypeTable(&mut ps)
+    if !validateBackendTypeTable(&mut ps, &table) || !table.complete:
+        return failReturnOrigin("incomplete ABI type table")
+    module: SemanticModule = buildSemanticModule(&mut ps, &table)
+    if !validateSemanticModuleShape(&module) || !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failReturnOrigin("fresh semantic snapshot did not validate")
+    identityFunction: i32 = -1
+    for symbolIndex in 0..module.symbols.len():
+        if semanticTextEquals(&module, module.symbols[symbolIndex].nameId, "identity"):
+            identityFunction = module.symbols[symbolIndex].id
+    if identityFunction < 0:
+        return failReturnOrigin("identity function symbol missing")
+    identitySummary: i32 = -1
+    for summaryIndex in 0..module.borrowSummaries.len():
+        if module.borrowSummaries[summaryIndex].functionSymbolId == identityFunction:
+            identitySummary = summaryIndex as i32
+    if identitySummary < 0:
+        return failReturnOrigin("identity reference parameter summary missing")
+    slot: usize = identitySummary as usize
+    if expected.equals("valid") || expected.equals("valid-index-1"):
+        expectedOrigin: i32 = 0
+        if expected.equals("valid-index-1"):
+            expectedOrigin = 1
+        if module.borrowSummaries[slot].bodyValidationStatus != 1 || module.borrowSummaries[slot].returnOriginParameterIndex != expectedOrigin || module.borrowSummaries[slot].escapePolicy != SEM_BORROW_ESCAPE_RETURN_PARAM:
+            return failReturnOrigin("direct identity return did not receive a validated parameter-origin contract")
+        savedOrigin: i32 = module.borrowSummaries[slot].returnOriginParameterIndex
+        savedPolicy: i32 = module.borrowSummaries[slot].escapePolicy
+        module.borrowSummaries[slot].returnOriginParameterIndex = -1
+        module.borrowSummaries[slot].escapePolicy = SEM_BORROW_ESCAPE_NONESCAPE_REQUIRED
+        if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failReturnOrigin("forged/downgraded return-origin contract was accepted")
+        module.borrowSummaries[slot].returnOriginParameterIndex = savedOrigin
+        module.borrowSummaries[slot].escapePolicy = savedPolicy
+        if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failReturnOrigin("restored return-origin contract did not validate")
+    else:
+        if module.borrowSummaries[slot].bodyValidationStatus != 0 || module.borrowSummaries[slot].returnOriginParameterIndex != -1 || module.borrowSummaries[slot].escapePolicy != SEM_BORROW_ESCAPE_NONESCAPE_REQUIRED:
+            return failReturnOrigin("unsupported return-origin body did not fail closed")
+    return 0

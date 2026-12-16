@@ -1,0 +1,2 @@
+static A: i32 = 1
+static B: i32 = A

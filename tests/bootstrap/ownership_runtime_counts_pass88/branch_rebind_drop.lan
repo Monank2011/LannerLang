@@ -1,0 +1,6 @@
+main() i32:
+    arena = Arena.create(32)
+    flag = 1
+    if flag == 1:
+        arena = Arena.create(64)
+    return 29

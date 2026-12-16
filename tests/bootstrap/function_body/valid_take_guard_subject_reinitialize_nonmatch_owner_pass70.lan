@@ -1,0 +1,4 @@
+main() i32:
+    result: Result[[]i32, []i32] = Err([7, 8])
+    take result is Ok(values) -> result = Err([9])
+    return 0

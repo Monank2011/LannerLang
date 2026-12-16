@@ -1,0 +1,10 @@
+Blob[data: []i32]
+
+read_first(value: &Blob) i32:
+    return value.data[0]
+
+main() i32:
+    value: Blob = Blob[data: [1, 2]]
+    reference: &mut Blob = &mut value
+    reference = Blob[data: [5, 6]]
+    return read_first(reference) + read_first(reference)

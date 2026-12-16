@@ -1,0 +1,7 @@
+Point[x: i32, y: i32]
+Holder[point: Point]
+
+main() i32:
+    point: Point = Point[x: 1, y: 2]
+    holder: Holder = Holder[point: point]
+    return point.x

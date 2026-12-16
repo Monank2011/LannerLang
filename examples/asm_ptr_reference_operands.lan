@@ -1,0 +1,29 @@
+# asmPtr with reference operands: an inline `&mut` integer, an inline `&mut` field, a bare
+# `&mut` integer parameter, and a bare `&mut` float parameter. Each returned pointer must reach
+# its place, so each read byte is the low byte of the value: 42, 42, 42, and 154 (low byte of 0.1).
+# The four bytes sum to 280, which an exit code wraps to 24.
+Pair[a:i64, b:i64]
+
+ptrOfInt(v: &mut i64) *mut u8:
+    unsafe:
+        return asmPtr("movq $1, $0", "=r,r", v)
+
+ptrOfFloat(v: &mut f64) *mut u8:
+    unsafe:
+        return asmPtr("movq $1, $0", "=r,r", v)
+
+main() i32:
+    x:i64=42
+    pr:Pair=Pair[a:1,b:42]
+    f:f64=0.1
+    unsafe:
+        pInline:*mut u8=asmPtr("movq $1, $0", "=r,r", &mut x)
+        pField:*mut u8=asmPtr("movq $1, $0", "=r,r", &mut pr.b)
+        vInline:u8=*pInline
+        vField:u8=*pField
+    pParam:*mut u8=ptrOfInt(&mut x)
+    pFloat:*mut u8=ptrOfFloat(&mut f)
+    unsafe:
+        vParam:u8=*pParam
+        vFloat:u8=*pFloat
+    return (vInline as i32) + (vField as i32) + (vParam as i32) + (vFloat as i32)

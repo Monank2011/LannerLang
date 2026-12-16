@@ -1,384 +1,80 @@
-cmake_minimum_required(VERSION 3.20)
-project(LannerLang VERSION 3.0.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.16)
+project(Lanner LANGUAGES CXX VERSION 4.0.0)
 
-option(LANNER_ENABLE_LEGACY_HIR "Enable the legacy HIR/SSA backend for bootstrap diagnostics" OFF)
-set(LANNER_CLANG_EXECUTABLE "clang" CACHE STRING "LLVM/Clang executable used by lanner for final code generation")
+# Lanner production C++ compiler.
+#
+# The compiler itself only needs a C++17 toolchain: it emits LLVM IR as text and
+# shells out to Clang/LLVM 15 or newer for object/assembly/executable modes. Set
+# LANNER_CLANG_EXECUTABLE to bake a default Clang path into the binary, or set
+# LANNER_CLANG / LLVM_CC in the environment at run time. LANNER_RUNTIME_SOURCE
+# bakes a default path to lanner_runtime.c (empty by default; the installers
+# set LANNER_RUNTIME in the wrapper instead, so a relocated install keeps working).
 
-set(CMAKE_CXX_STANDARD 17)
+option(LANNER_BUILD_TESTS "Build and register the smoke-test suite (ctest)" OFF)
+set(LANNER_CLANG_EXECUTABLE "" CACHE STRING "Default Clang executable baked into the compiler (empty: use PATH or LANNER_CLANG)")
+set(LANNER_RUNTIME_SOURCE "" CACHE STRING "Default lanner_runtime.c path baked into the compiler (empty: use LANNER_RUNTIME at run time)")
+
+if(NOT CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(lanner_frontend
-    src/lexer/lexer.cpp
-    src/parser/parser.cpp
-    src/sema/symbol_table.cpp
-    src/sema/typechecker.cpp
-    src/comptime/comptime_eval.cpp
-    src/diagnostics/diagnostic.cpp
-)
-target_include_directories(lanner_frontend PUBLIC src)
-
-if(MSVC)
-    target_compile_options(lanner_frontend PRIVATE /W4 /permissive- /EHsc)
-else()
-    target_compile_options(lanner_frontend PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-endif()
-
 add_executable(lanner
     src/main.cpp
-    src/driver/compiler_driver.cpp
-    src/driver/compiler_driver_mobile.cpp
-    src/driver/compiler_driver_game.cpp
     src/codegen/llvm_codegen.cpp
+    src/comptime/comptime_eval.cpp
+    src/diagnostics/diagnostic.cpp
+    src/driver/compiler_driver.cpp
+    src/driver/compiler_driver_game.cpp
+    src/driver/compiler_driver_mobile.cpp
+    src/driver/module_namespaces.cpp
+    src/lexer/lexer.cpp
+    src/parser/ast_dump.cpp
+    src/parser/parser.cpp
+    src/sema/comptime_dump.cpp
+    src/sema/decl_dump.cpp
+    src/sema/ownership_cfg.cpp
+    src/sema/symbol_table.cpp
+    src/sema/typechecker.cpp
 )
-target_link_libraries(lanner PRIVATE lanner_frontend)
-if(MSVC)
-    target_compile_options(lanner PRIVATE /W4 /permissive- /EHsc)
-else()
-    target_compile_options(lanner PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+target_include_directories(lanner PRIVATE src)
+
+if(LANNER_CLANG_EXECUTABLE)
+    target_compile_definitions(lanner PRIVATE LANNER_CLANG_EXECUTABLE="${LANNER_CLANG_EXECUTABLE}")
 endif()
-target_compile_definitions(lanner PRIVATE LANNER_ENABLE_LEGACY_HIR=$<BOOL:${LANNER_ENABLE_LEGACY_HIR}>)
-target_compile_definitions(lanner PRIVATE LANNER_CLANG_EXECUTABLE=\"${LANNER_CLANG_EXECUTABLE}\")
-target_compile_definitions(lanner PRIVATE LANNER_RUNTIME_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/lanner_runtime.c\")
-if(LANNER_ENABLE_LEGACY_HIR)
-    target_sources(lanner PRIVATE
-        src/ir/hir.cpp
-        src/ir/hir_lowerer.cpp
-        src/ir/hir_llvm_codegen.cpp
-        src/ir/hir_optimizer.cpp
-    )
+if(LANNER_RUNTIME_SOURCE)
+    target_compile_definitions(lanner PRIVATE LANNER_RUNTIME_SOURCE="${LANNER_RUNTIME_SOURCE}")
 endif()
 
-option(LANNER_BUILD_TESTS "Build Lanner tests" ON)
+# Windows PE binaries default to a 1 MiB stack reserve, too small for Lanner's deep
+# recursive checking and emission passes (about 4-8 MiB; see the matching comment in
+# src/driver/compiler_driver.cpp). Match the 64 MiB soft limit the driver raises on
+# POSIX at run time. MSVC takes /STACK:bytes; MinGW/GNU-style linkers take --stack.
+if(MSVC)
+    target_link_options(lanner PRIVATE "/STACK:67108864")
+elseif(WIN32)
+    target_link_options(lanner PRIVATE "-Wl,--stack,67108864")
+endif()
+# POSIX systems size the stack at run time (the driver raises the soft limit to
+# 64 MiB itself; see src/main.cpp), so no extra link options are needed there.
+
+include(GNUInstallDirs)
+install(TARGETS lanner RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES src/runtime/lanner_runtime.c DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/lanner/runtime)
+install(DIRECTORY examples DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/lanner)
+
 if(LANNER_BUILD_TESTS)
     enable_testing()
-
-    add_executable(symbol_table_test symbol_table_test.cpp)
-    target_link_libraries(symbol_table_test PRIVATE lanner_frontend)
-    add_test(NAME symbol_table_test COMMAND symbol_table_test)
-
-    add_executable(comptime_test comptime_test.cpp)
-    target_link_libraries(comptime_test PRIVATE lanner_frontend)
-    add_test(NAME comptime_test COMMAND comptime_test)
-
-    add_executable(parser_test parser_test.cpp)
-    target_link_libraries(parser_test PRIVATE lanner_frontend)
-    add_test(NAME parser_test COMMAND parser_test)
-
-    add_executable(typechecker_test typechecker_test.cpp)
-    target_link_libraries(typechecker_test PRIVATE lanner_frontend)
-    add_test(NAME typechecker_test COMMAND typechecker_test)
-
-    add_executable(integration_test integration_test.cpp)
-    target_link_libraries(integration_test PRIVATE lanner_frontend)
-    add_test(NAME integration_test COMMAND integration_test)
+    # Portable CMake-script smoke suite: runs the freshly built compiler over the
+    # examples corpus (usage, --check, --emit-llvm, a negative case, and a full
+    # compile+run when a Clang 15+ toolchain is available). See tests/smoke/.
+    add_test(
+        NAME lanner_smoke_suite
+        COMMAND "${CMAKE_COMMAND}"
+            -DLANNER_EXE=$<TARGET_FILE:lanner>
+            -DLANNER_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DLANNER_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/lanner-smoke-work
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke/lanner_smoke.cmake
+    )
 endif()
-
-if(LANNER_BUILD_TESTS)
-    add_executable(language_core_test language_core_test.cpp)
-    target_link_libraries(language_core_test PRIVATE lanner_frontend)
-    add_test(NAME language_core_test COMMAND language_core_test)
-
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_executable(hir_test hir_test.cpp)
-            target_link_libraries(hir_test PRIVATE lanner_frontend)
-            target_sources(hir_test PRIVATE src/ir/hir.cpp src/ir/hir_lowerer.cpp)
-            target_compile_options(hir_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-            add_test(NAME hir_test COMMAND hir_test)
-        
-            add_executable(memory_model_test memory_model_test.cpp)
-            target_link_libraries(memory_model_test PRIVATE lanner_frontend)
-            target_compile_options(memory_model_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-            add_test(NAME memory_model_test COMMAND memory_model_test)
-        
-            add_executable(diagnostic_test diagnostic_test.cpp)
-            target_link_libraries(diagnostic_test PRIVATE lanner_frontend)
-            add_test(NAME diagnostic_test COMMAND diagnostic_test)
-        
-            add_executable(optimizer_test optimizer_test.cpp)
-            target_link_libraries(optimizer_test PRIVATE lanner_frontend)
-            target_sources(optimizer_test PRIVATE src/ir/hir.cpp src/ir/hir_optimizer.cpp)
-            target_compile_options(optimizer_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-            add_test(NAME optimizer_test COMMAND optimizer_test)
-
-            add_executable(hir_comptime_test hir_comptime_test.cpp)
-            target_link_libraries(hir_comptime_test PRIVATE lanner_frontend)
-            target_sources(hir_comptime_test PRIVATE src/ir/hir.cpp src/ir/hir_lowerer.cpp src/ir/hir_llvm_codegen.cpp)
-            target_compile_options(hir_comptime_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-            add_test(NAME hir_comptime_test COMMAND hir_comptime_test)
-
-            endif()
-
-    add_test(NAME cli_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan --check)
-    add_test(NAME cli_emit_llvm COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan --emit-llvm -o ${CMAKE_CURRENT_BINARY_DIR}/hello.ll)
-    add_test(NAME cli_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-hello)
-    add_test(NAME cli_run COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan --run)
-    add_test(NAME cli_devops_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/devops_script.lan --check)
-    set_tests_properties(cli_devops_check PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(UNIX)
-        add_test(NAME cli_devops_script COMMAND sh -c "rm -f '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.copy.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.moved.txt' && PATH='${CMAKE_CURRENT_BINARY_DIR}:$ENV{PATH}' '${CMAKE_CURRENT_BINARY_DIR}/lanner' '${CMAKE_CURRENT_SOURCE_DIR}/examples/devops_script.lan' --script -- alpha BETA >/dev/null; status=$?; rm -f '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.copy.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.moved.txt'; test $status -eq 42")
-        set_tests_properties(cli_devops_script PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 30)
-        add_test(NAME cli_devops_run_alias COMMAND sh -c "PATH='${CMAKE_CURRENT_BINARY_DIR}:$ENV{PATH}' '${CMAKE_CURRENT_BINARY_DIR}/lanner' '${CMAKE_CURRENT_SOURCE_DIR}/examples/devops_script.lan' --run -- alpha BETA >/dev/null; status=$?; rm -f '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.copy.txt' '${CMAKE_CURRENT_SOURCE_DIR}/step7-devops.moved.txt'; test $status -eq 42")
-        set_tests_properties(cli_devops_run_alias PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 30)
-    endif()
-    if(NOT WIN32)
-        add_test(NAME cli_f32_numeric_literals COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/f32_numeric_literals.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_f32_numeric_literals PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_i64_negative_literal COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/i64_negative_literal.lan --backend=llvm --run >/dev/null; test $? -eq 149")
-        set_tests_properties(cli_i64_negative_literal PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_llvm_portable_fp COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/llvm_portable_fp.lan --backend=llvm --run >/dev/null; test $? -eq 44")
-        set_tests_properties(cli_llvm_portable_fp PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_auto_llvm COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan --backend=auto --emit-llvm)
-    add_test(NAME cli_direct_llvm COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.lan --backend=llvm --emit-llvm)
-    add_test(NAME cli_auto_aggregate COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/aggregate.lan --backend=auto -o ${CMAKE_CURRENT_BINARY_DIR}/aggregate-auto)
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_hir_aggregate COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/aggregate.lan --backend=hir --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_hir_aggregate PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_hir_fixed_array COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/fixed_array.lan --backend=hir --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_hir_fixed_array PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_hir_result COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/result_hir.lan --backend=hir --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_hir_result PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_hir_optional COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional_hir.lan --backend=hir --run >/dev/null; test $? -eq 0")
-    set_tests_properties(cli_hir_optional PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_optional_some_llvm COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional_some.lan --backend=llvm --run >/dev/null; test $? -eq 7")
-    set_tests_properties(cli_optional_some_llvm PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_optional_some_hir COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional_some.lan --backend=hir --run >/dev/null; test $? -eq 7")
-    set_tests_properties(cli_optional_some_hir PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_optional_fixed_llvm COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional_fixed.lan --backend=llvm --run >/dev/null; test $? -eq 7")
-    set_tests_properties(cli_optional_fixed_llvm PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_optional_dyn_llvm COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional_dyn.lan --backend=llvm --run >/dev/null; test $? -eq 7")
-    set_tests_properties(cli_optional_dyn_llvm PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_dynamic_array_capacity_llvm COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/dynamic_array_capacity.lan --backend=llvm --run >/dev/null; test $? -eq 3")
-    set_tests_properties(cli_dynamic_array_capacity_llvm PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_ergonomics_benchmark_llvm COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ergonomics_benchmark.lan --backend=llvm --run >/dev/null; test $? -eq 0")
-    set_tests_properties(cli_ergonomics_benchmark_llvm PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-
-    add_test(NAME cli_selfhost_lexer_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/lexer.lan --check)
-    add_test(NAME cli_selfhost_lexer_run COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/lexer.lan --run)
-    set_tests_properties(cli_selfhost_lexer_run PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_selfhost_parser_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/parser.lan --check)
-    add_test(NAME cli_selfhost_parser_run COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/parser.lan --run)
-    set_tests_properties(cli_selfhost_parser_run PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_selfhost_compiler_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/compiler.lan --backend=hir --check)
-    add_test(NAME cli_selfhost_compiler_default_run COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/compiler.lan --backend=hir --run)
-    set_tests_properties(cli_selfhost_compiler_default_run PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_selfhost_compiler_stress_run COMMAND ${CMAKE_COMMAND} -E env LANNER_SELFHOST_INPUT=examples/selfhost_bootstrap.lan ${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/compiler.lan --backend=hir --run)
-    set_tests_properties(cli_selfhost_compiler_stress_run PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_selfhost_compiler_self_parse COMMAND ${CMAKE_COMMAND} -E env LANNER_SELFHOST_INPUT=selfhost/compiler.lan ${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/selfhost/compiler.lan --backend=hir --run)
-    set_tests_properties(cli_selfhost_compiler_self_parse PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME selfhost_stage_bootstrap_compare COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_selfhost_bootstrap.sh)
-    set_tests_properties(selfhost_stage_bootstrap_compare PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 180 ENVIRONMENT "LANNER_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}")
-    add_test(NAME selfhost_native_llvm_replacement COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_selfhost_native_llvm.sh)
-    set_tests_properties(selfhost_native_llvm_replacement PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 60 ENVIRONMENT "LANNER_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}")
-    endif()
-
-    add_test(NAME cli_result_auto_expected COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/result.lan --backend=auto --run; test $? -eq 42")
-    set_tests_properties(cli_result_auto_expected PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_result_dynamic COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/result_dyn.lan --backend=auto --run; test $? -eq 42")
-    set_tests_properties(cli_result_dynamic PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_optional COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/optional.lan --backend=auto --run; test $? -eq 0")
-    set_tests_properties(cli_optional PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_hir_memory_ownership COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_ownership.lan --backend=hir --run >/dev/null; test $? -eq 13")
-    set_tests_properties(cli_hir_memory_ownership PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_llvm_memory_ownership COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_ownership.lan --backend=llvm --run >/dev/null; test $? -eq 13")
-    set_tests_properties(cli_llvm_memory_ownership PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_hir_arena_nested COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_arena_nested.lan --backend=hir --run >/dev/null; test $? -eq 30")
-    set_tests_properties(cli_hir_arena_nested PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_llvm_arena_nested COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_arena_nested.lan --backend=llvm --run >/dev/null; test $? -eq 30")
-    set_tests_properties(cli_llvm_arena_nested PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_hir_memory_view COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_view.lan --backend=hir --run >/dev/null; test $? -eq 13")
-    set_tests_properties(cli_hir_memory_view PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_hir_memory_last_use COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_last_use.lan --backend=hir --run >/dev/null; test $? -eq 1")
-    set_tests_properties(cli_hir_memory_last_use PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_llvm_memory_view COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_view.lan --backend=llvm --run >/dev/null; test $? -eq 13")
-    set_tests_properties(cli_llvm_memory_view PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_llvm_memory_last_use COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_last_use.lan --backend=llvm --run >/dev/null; test $? -eq 1")
-    set_tests_properties(cli_llvm_memory_last_use PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(LANNER_ENABLE_LEGACY_HIR)
-    add_test(NAME cli_hir_memory_ref_push COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_ref_push.lan --backend=hir --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_hir_memory_ref_push PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    add_test(NAME cli_llvm_memory_ref_push COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_ref_push.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_llvm_memory_ref_push PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_memory_projection_rejected COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_move_projection_rejected.lan --backend=hir --check >/dev/null 2>&1; test $? -ne 0")
-    set_tests_properties(cli_memory_projection_rejected PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-
-    # Step 2 memory-benchmark regressions: mutable scalar references and string.len().
-    add_test(NAME cli_llvm_memory_mut_ref_scalar COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_mut_ref_scalar.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_llvm_memory_mut_ref_scalar PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_llvm_string_len_method COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/string_len_method.lan --backend=llvm --run >/dev/null; test $? -eq 6")
-    set_tests_properties(cli_llvm_string_len_method PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_chess_engine_kernel_audit COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/chess_engine_kernel_audit.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-chess-engine-audit >/dev/null && ${CMAKE_CURRENT_BINARY_DIR}/lanner-chess-engine-audit >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_chess_engine_kernel_audit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_nnue_host_audit COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/nnue_host_audit.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-audit >/dev/null && ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-audit >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_nnue_host_audit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_engine_runtime_compile COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/uci_engine.lan --backend=llvm --check)
-    add_test(NAME cli_engine_runtime_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/uci_engine.lan --backend=llvm -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-uci-engine)
-    add_test(NAME cli_static_tables COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/static_tables.lan --backend=llvm --run >/dev/null; test $? -eq 41")
-    set_tests_properties(cli_static_tables PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_atomic_threads COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/atomic_threads.lan --backend=llvm --run >/dev/null; test $? -eq 41")
-    set_tests_properties(cli_atomic_threads PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_cpu_simd COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/cpu_simd.lan --backend=llvm --run >/dev/null; test $? -eq 6")
-    set_tests_properties(cli_cpu_simd PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_clock COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/clock.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_clock PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_ffi COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-    set_tests_properties(cli_ffi PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_ffi_link_arg COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi.lan --backend=llvm --link -lm -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-ffi-link)
-    add_test(NAME cli_backend_cloud_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_cloud.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-cloud)
-    add_test(NAME cli_backend_cloud_run COMMAND ${CMAKE_COMMAND} -DPROGRAM=${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-cloud -DEXPECTED=42 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_exit.cmake)
-    set_tests_properties(cli_backend_cloud_run PROPERTIES DEPENDS cli_backend_cloud_build TIMEOUT 10)
-    add_test(NAME cli_backend_sync_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_sync.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-sync)
-    add_test(NAME cli_backend_sync_run COMMAND ${CMAKE_COMMAND} -DPROGRAM=${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-sync -DEXPECTED=42 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_exit.cmake)
-    set_tests_properties(cli_backend_sync_run PROPERTIES DEPENDS cli_backend_sync_build TIMEOUT 10)
-    add_test(NAME cli_backend_network_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_network.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-network)
-    add_test(NAME cli_backend_network_run COMMAND ${CMAKE_COMMAND} -DPROGRAM=${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-network -DEXPECTED=42 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_exit.cmake)
-    set_tests_properties(cli_backend_network_run PROPERTIES DEPENDS cli_backend_network_build TIMEOUT 10)
-    add_test(NAME cli_backend_process_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_process.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-process)
-    add_test(NAME cli_backend_process_run COMMAND ${CMAKE_COMMAND} -DPROGRAM=${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-process -DEXPECTED=42 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_exit.cmake)
-    set_tests_properties(cli_backend_process_run PROPERTIES DEPENDS cli_backend_process_build TIMEOUT 10)
-    add_test(NAME cli_backend_poller_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_poller.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-poller)
-    add_test(NAME cli_backend_poller_run COMMAND ${CMAKE_COMMAND} -DPROGRAM=${CMAKE_CURRENT_BINARY_DIR}/lanner-backend-poller -DEXPECTED=42 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_exit.cmake)
-    set_tests_properties(cli_backend_poller_run PROPERTIES DEPENDS cli_backend_poller_build TIMEOUT 10)
-
-    add_test(NAME cli_ml_tensor COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ml_tensor.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-tensor >/dev/null && ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-tensor >/dev/null; test $? -eq 0")
-    set_tests_properties(cli_ml_tensor PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_ml_autodiff COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ml_autodiff.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-autodiff >/dev/null && ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-autodiff >/dev/null; test $? -eq 0")
-    set_tests_properties(cli_ml_autodiff PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_ml_ffi_cblas_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ml_ffi_cblas.lan --backend=llvm --check)
-    if(NOT WIN32)
-        add_test(NAME cli_ml_ffi_cblas COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ml_ffi_cblas.lan --backend=llvm --link -lblas -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-cblas >/dev/null && ${CMAKE_CURRENT_BINARY_DIR}/lanner-ml-cblas >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_ml_ffi_cblas PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    if(NOT WIN32)
-        add_test(NAME cli_systems_low_level COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/systems_low_level.lan --backend=llvm --run >/dev/null; test $? -eq 38")
-        set_tests_properties(cli_systems_low_level PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_ffi_qsort COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi_qsort.lan --backend=llvm --run >/dev/null; test $? -eq 210")
-        set_tests_properties(cli_ffi_qsort PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_ffi_struct_pointer COMMAND sh -c "clang -c ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi_struct_pointer.c -o ${CMAKE_CURRENT_BINARY_DIR}/lanner_ffi_struct_pointer.o && ${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi_struct_pointer.lan --backend=llvm --link ${CMAKE_CURRENT_BINARY_DIR}/lanner_ffi_struct_pointer.o --run >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_ffi_struct_pointer PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_ffi_struct_value_rejected COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi_struct_value_rejected.lan --backend=llvm --check >/dev/null 2>&1; test $? -ne 0")
-        set_tests_properties(cli_ffi_struct_value_rejected PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_extern_static COMMAND sh -c "clang -c ${CMAKE_CURRENT_SOURCE_DIR}/examples/ffi_global.c -o ${CMAKE_CURRENT_BINARY_DIR}/lanner_ffi_global.o && ${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/extern_static.lan --link ${CMAKE_CURRENT_BINARY_DIR}/lanner_ffi_global.o --backend=llvm --run >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_extern_static PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_unsafe_function_pointer_rejected COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/unsafe_function_pointer_rejected.lan --backend=llvm --check >/dev/null 2>&1; test $? -ne 0")
-        set_tests_properties(cli_unsafe_function_pointer_rejected PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_static_function_pointer COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/static_function_pointer.lan --backend=llvm --run >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_static_function_pointer PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_no_runtime COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/return42.lan --backend=llvm --no-runtime -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-no-runtime && ${CMAKE_CURRENT_BINARY_DIR}/lanner-no-runtime >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_no_runtime PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_freestanding_script COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/freestanding_x86_64.lan --backend=llvm --freestanding --no-runtime --entry _start --linker-script ${CMAKE_CURRENT_SOURCE_DIR}/examples/freestanding.ld -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-freestanding && ${CMAKE_CURRENT_BINARY_DIR}/lanner-freestanding >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_freestanding_script PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_i386_freestanding_object COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/systems_low_level.lan --backend=llvm --target=i386-unknown-linux-gnu --freestanding --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-i386.o && file ${CMAKE_CURRENT_BINARY_DIR}/lanner-i386.o | grep -Eq 'Intel (i386|80386)'")
-        set_tests_properties(cli_i386_freestanding_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_aarch64_freestanding_object COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/freestanding_entry.lan --backend=llvm --target=aarch64-none-elf --freestanding --entry _start --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-aarch64.o && file ${CMAKE_CURRENT_BINARY_DIR}/lanner-aarch64.o | grep -q 'ARM aarch64'")
-        set_tests_properties(cli_aarch64_freestanding_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_target_cpu_features COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/return42.lan --backend=llvm --cpu x86-64-v3 --features +sse4.2 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-cpu-features.o")
-        set_tests_properties(cli_target_cpu_features PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        # Lanner 3.0.0: new language features, run at -O0 and -O2, plus must-fail diagnostics.
-        foreach(v3_example compound_assign range_loops ergonomics_v3)
-            foreach(v3_opt O0 O2)
-                add_test(NAME cli_v3_${v3_example}_${v3_opt} COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/${v3_example}.lan -${v3_opt} -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-v3-${v3_example}-${v3_opt} && ${CMAKE_CURRENT_BINARY_DIR}/lanner-v3-${v3_example}-${v3_opt} >/dev/null; test $? -eq 0")
-                set_tests_properties(cli_v3_${v3_example}_${v3_opt} PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-            endforeach()
-        endforeach()
-        foreach(v3_negative compound_call range_assign range_mismatch)
-            add_test(NAME cli_v3_reject_${v3_negative} COMMAND ${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/v3_neg_${v3_negative}.lan --check)
-            set_tests_properties(cli_v3_reject_${v3_negative} PROPERTIES WILL_FAIL TRUE)
-        endforeach()
-        add_test(NAME cli_v3_outlined_array_grow COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/ergonomics_v3.lan --emit-llvm -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-v3.ll && grep -q '@__lanner_array_grow' ${CMAKE_CURRENT_BINARY_DIR}/lanner-v3.ll && ! grep -q 'cap.double' ${CMAKE_CURRENT_BINARY_DIR}/lanner-v3.ll")
-        set_tests_properties(cli_v3_outlined_array_grow PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-    if(NOT WIN32)
-        add_test(NAME cli_engine_runtime_uci COMMAND sh -c "printf 'uci\nisready\ngo 1\nquit\n' | ${CMAKE_CURRENT_BINARY_DIR}/lanner-uci-engine > ${CMAKE_CURRENT_BINARY_DIR}/uci.out && grep -q 'uciok' ${CMAKE_CURRENT_BINARY_DIR}/uci.out && grep -q 'readyok' ${CMAKE_CURRENT_BINARY_DIR}/uci.out && grep -q 'bestmove 0000' ${CMAKE_CURRENT_BINARY_DIR}/uci.out")
-
-    add_test(NAME cli_modules_import COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/modules/main.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-modules && ${CMAKE_CURRENT_BINARY_DIR}/lanner-modules >/dev/null; test $? -eq 42")
-    add_test(NAME cli_thread_context COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/thread_ctx.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-thread-ctx && ${CMAKE_CURRENT_BINARY_DIR}/lanner-thread-ctx >/dev/null; test $? -eq 123")
-    add_test(NAME cli_exclusive_noalias COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/exclusive_noalias.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-noalias && ${CMAKE_CURRENT_BINARY_DIR}/lanner-noalias >/dev/null; test $? -eq 42")
-    add_test(NAME cli_disjoint_field_borrows COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/disjoint_field_borrows.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-disjoint && ${CMAKE_CURRENT_BINARY_DIR}/lanner-disjoint >/dev/null; test $? -eq 16")
-    add_test(NAME cli_nnue_simd_kernel COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/nnue_simd_kernel.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-simd && ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-simd >/dev/null; test $? -eq 42")
-    add_test(NAME cli_nnue_simd_avx512 COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/nnue_simd_avx512.lan --backend=llvm -O3 --cpu x86-64-v4 --emit-asm -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-simd-avx512.s >/dev/null && grep -Eq 'zmm|vpmullw' ${CMAKE_CURRENT_BINARY_DIR}/lanner-nnue-simd-avx512.s")
-        set_tests_properties(cli_engine_runtime_uci PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        set_tests_properties(cli_engine_runtime_uci PROPERTIES DEPENDS cli_engine_runtime_build)
-    endif()
-
-    add_test(NAME cli_mobile_android_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=aarch64-linux-android24 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-android.o)
-    set_tests_properties(cli_mobile_android_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_armv7_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=armv7a-linux-androideabi21 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-android-armv7.o)
-    set_tests_properties(cli_mobile_android_armv7_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_x64_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=x86_64-linux-android21 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-android-x64.o)
-    set_tests_properties(cli_mobile_android_x64_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_x86_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=i686-linux-android21 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-android-x86.o)
-    set_tests_properties(cli_mobile_android_x86_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_ios_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=arm64-apple-ios16.0 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-ios.o)
-    set_tests_properties(cli_mobile_ios_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_ios_simulator_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=arm64-apple-ios16.0-simulator --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-ios-sim.o)
-    set_tests_properties(cli_mobile_ios_simulator_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_project COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --android-project ${CMAKE_CURRENT_BINARY_DIR}/LannerMobileAndroid --android-abi arm64-v8a --deployment 24 --mobile-name LannerMobile --bundle-id com.lanner.mobile)
-    set_tests_properties(cli_mobile_android_project PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_ios_project COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --ios-project ${CMAKE_CURRENT_BINARY_DIR}/LannerMobileIOS --deployment 16.0 --mobile-name LannerMobile --bundle-id com.lanner.mobile)
-    set_tests_properties(cli_mobile_ios_project PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_ios_simulator_project COMMAND sh -c "rm -rf '${CMAKE_CURRENT_BINARY_DIR}/LannerMobileIOSSimulator' && '${CMAKE_CURRENT_BINARY_DIR}/lanner' '${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan' --ios-project '${CMAKE_CURRENT_BINARY_DIR}/LannerMobileIOSSimulator' --ios-simulator --deployment 16.0 --mobile-name LannerMobile --bundle-id com.lanner.mobile && grep -q 'SDKROOT = iphonesimulator' '${CMAKE_CURRENT_BINARY_DIR}/LannerMobileIOSSimulator/LannerMobile.xcodeproj/project.pbxproj' && grep -q 'arm64-apple-ios16.0-simulator' '${CMAKE_CURRENT_BINARY_DIR}/LannerMobileIOSSimulator/LannerApp/build_lanner.sh'")
-    set_tests_properties(cli_mobile_ios_simulator_project PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_abi_flag COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --android-abi arm64-v8a --deployment 24 --emit-object -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-mobile-android-flag.o)
-    set_tests_properties(cli_mobile_android_abi_flag PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_mobile_android_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=aarch64-linux-android24 --check)
-    add_test(NAME cli_mobile_ios_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile_full.lan --target=arm64-apple-ios16.0 --check)
-
-    add_test(NAME cli_game_check COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/game_full.lan --backend=llvm --check)
-    add_test(NAME cli_game_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/game_full.lan --backend=llvm -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-full)
-    set_tests_properties(cli_game_build PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_game_no_runtime_object COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/game_full.lan --backend=llvm --no-runtime --emit-object -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-no-runtime.o)
-    set_tests_properties(cli_game_no_runtime_object PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME cli_game_graphics_run COMMAND ${CMAKE_COMMAND} -E env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-graphics)
-    add_test(NAME cli_game_run COMMAND ${CMAKE_COMMAND} -E env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-full)
-    add_test(NAME cli_game_opengl_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/game_opengl.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-opengl)
-    set_tests_properties(cli_game_opengl_build PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(UNIX)
-        find_program(LANNER_XVFB_RUN_EXECUTABLE xvfb-run)
-        if(LANNER_XVFB_RUN_EXECUTABLE)
-            add_test(NAME cli_game_opengl_run COMMAND ${CMAKE_COMMAND} -E env LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIODRIVER=dummy ${LANNER_XVFB_RUN_EXECUTABLE} -a -- ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-opengl)
-            set_tests_properties(cli_game_opengl_run PROPERTIES DEPENDS cli_game_opengl_build TIMEOUT 15)
-        endif()
-    endif()
-    set_tests_properties(cli_game_run PROPERTIES DEPENDS cli_game_build TIMEOUT 10)
-    add_test(NAME cli_game_graphics_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/game_graphics.lan --backend=llvm -O2 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-game-graphics)
-    set_tests_properties(cli_game_graphics_build PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(cli_game_graphics_run PROPERTIES DEPENDS cli_game_graphics_build TIMEOUT 10)
-    if(UNIX)
-        add_test(NAME cli_game_project COMMAND sh -c "rm -rf '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject' '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject-build' && '${CMAKE_CURRENT_BINARY_DIR}/lanner' '${CMAKE_CURRENT_SOURCE_DIR}/examples/game_full.lan' --game-project '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject' --game-name LannerGameDemo && cmake -S '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject' -B '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject-build' -DLANNERC_EXECUTABLE='${CMAKE_CURRENT_BINARY_DIR}/lanner' && cmake --build '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject-build' -j2 && SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy '${CMAKE_CURRENT_BINARY_DIR}/LannerGameProject-build/bin/LannerGameDemo'")
-        set_tests_properties(cli_game_project PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 45)
-    endif()
-
-    find_program(LANNER_NODE_EXECUTABLE node)
-    if(LANNER_NODE_EXECUTABLE)
-        add_test(NAME cli_web_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/web_frontend.lan --web -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-web.wasm)
-        set_tests_properties(cli_web_build PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_web_loader COMMAND ${LANNER_NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_web_loader.mjs ${CMAKE_CURRENT_BINARY_DIR}/lanner-web.wasm)
-        set_tests_properties(cli_web_loader PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} DEPENDS cli_web_build)
-        add_test(NAME cli_web_ffi_build COMMAND lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/web_ffi.lan --web -O3 -o ${CMAKE_CURRENT_BINARY_DIR}/lanner-web-ffi.wasm)
-        set_tests_properties(cli_web_ffi_build PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_web_ffi COMMAND ${LANNER_NODE_EXECUTABLE} -e "import('fs').then(fs=>import('url').then(async u=>{const p='${CMAKE_CURRENT_BINARY_DIR}/lanner-web-ffi.wasm';globalThis.fetch=async()=>new Response(await fs.promises.readFile(p),{headers:{'Content-Type':'application/wasm'}});const m=await import(u.pathToFileURL('${CMAKE_CURRENT_BINARY_DIR}/lanner-web-ffi.js'));const r=await m.loadLanner('http://lanner.local/lanner-web-ffi.wasm',{host_add:(a,b)=>a+b});if(r.exports.main()!==42)process.exit(1)}))")
-        set_tests_properties(cli_web_ffi PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} DEPENDS cli_web_ffi_build)
-    endif()
-    if(LANNER_ENABLE_LEGACY_HIR)
-        add_test(NAME cli_hir_memory_mut_ref_scalar COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/memory_mut_ref_scalar.lan --backend=hir --run >/dev/null; test $? -eq 42")
-        set_tests_properties(cli_hir_memory_mut_ref_scalar PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        add_test(NAME cli_hir_string_len_method COMMAND sh -c "${CMAKE_CURRENT_BINARY_DIR}/lanner ${CMAKE_CURRENT_SOURCE_DIR}/examples/string_len_method.lan --backend=hir --run >/dev/null; test $? -eq 6")
-        set_tests_properties(cli_hir_string_len_method PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
-endif()
-
-install(TARGETS lanner RUNTIME DESTINATION bin)

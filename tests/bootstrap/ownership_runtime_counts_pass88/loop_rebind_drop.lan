@@ -1,0 +1,7 @@
+main() i32:
+    arena = Arena.create(32)
+    i = 0
+    while i < 2:
+        arena = Arena.create(64)
+        i = i + 1
+    return 31

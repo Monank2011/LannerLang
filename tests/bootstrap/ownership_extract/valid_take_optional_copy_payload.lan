@@ -1,0 +1,4 @@
+main() i32:
+    value: i32? = 42
+    take value is Some(payload) -> return payload
+    return 0

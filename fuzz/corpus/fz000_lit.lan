@@ -1,0 +1,5 @@
+main() i32:
+    c: u8 = 12
+    r: u8 = (c) & (2 + 5)
+    print(r)
+    return 0

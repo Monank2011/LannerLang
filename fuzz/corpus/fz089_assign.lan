@@ -1,0 +1,7 @@
+fn f(v: i64) i32:
+    return v as i32
+main() i32:
+    x: i64 = 5
+    y: i32 = x
+    print(y)
+    return 0

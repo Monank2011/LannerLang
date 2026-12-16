@@ -1,0 +1,4 @@
+main() i32:
+    k: u64 = 3
+    m: u64 = 1 << k
+    return m as i32 - 8

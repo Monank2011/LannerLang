@@ -50,6 +50,7 @@ int64_t ComptimeEvaluator::checkedIntOp(int64_t l, int64_t r, const std::string&
 
 ComptimeValue ComptimeEvaluator::evaluate(const Expr* expr) {
     if (!expr) throw std::runtime_error("Cannot evaluate a null expression at comptime");
+    EvalDepthGuard guard(*this, expr);
     switch (expr->kind) {
         case ExprKind::IntLit: {
             const std::string& text = expr->strValue;
@@ -65,7 +66,17 @@ ComptimeValue ComptimeEvaluator::evaluate(const Expr* expr) {
             }
             return static_cast<int64_t>(raw);
         }
-        case ExprKind::FloatLit: return std::stod(expr->strValue);
+        case ExprKind::FloatLit: {
+            // Out-of-range literals (1e999) used to escape as a bare
+            // std::stod exception; give them a located comptime error.
+            try {
+                return std::stod(expr->strValue);
+            } catch (const std::exception&) {
+                throw std::runtime_error("floating-point literal '" + expr->strValue +
+                                             "' is out of range at comptime (line " +
+                                             std::to_string(expr->line) + ")");
+            }
+        }
         case ExprKind::StringLit: return expr->strValue;
         case ExprKind::UnaryOp: return evalUnary(expr);
         case ExprKind::BinaryOp: return evalBinary(expr);

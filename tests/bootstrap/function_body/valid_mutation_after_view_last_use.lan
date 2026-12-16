@@ -1,0 +1,6 @@
+main() i32:
+    xs: []i32 = []i32
+    xs.push(1)
+    v: View[i32] = xs[0:1]
+    xs.push(2)
+    return 0

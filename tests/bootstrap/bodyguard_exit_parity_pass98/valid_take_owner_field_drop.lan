@@ -1,0 +1,11 @@
+# Pass 98: a tagged payload has an owned array field and a scalar sibling; extracting the scalar
+# must preserve ownership of the payload object so its array field is destroyed exactly once.
+Owner98[data: []i32, marker: i32]
+
+dropOwnerField98() i32:
+    result: Result[Owner98, i32] = Ok(Owner98[data: [51, 52, 53, 54], marker: 9])
+    take result is Ok(owner) -> return owner.marker
+    return 17
+
+main() i32:
+    return dropOwnerField98()

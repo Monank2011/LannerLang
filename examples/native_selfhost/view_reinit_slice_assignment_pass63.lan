@@ -1,0 +1,17 @@
+choose(flag: bool, values: View[i32]) View[i32]:
+    alias: View[i32] = values
+    while flag:
+        alias = values[:]
+        if flag:
+            return alias
+        else:
+            break
+    return alias
+
+main() i32:
+    values: [1]i32 = [66]
+    view: View[i32] = values[:]
+    selected: View[i32] = choose(false, view)
+    if selected[0] != 66:
+        return 1
+    return 0

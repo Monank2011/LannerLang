@@ -1,0 +1,9 @@
+forward(values: View[i32]) View[i32]:
+    return values
+
+main() i32:
+    values: []i32 = [10]
+    view: View[i32] = values[:]
+    returned: View[i32] = forward(view)
+    values.push(20)
+    return returned[0]

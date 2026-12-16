@@ -1,0 +1,7 @@
+Point[x: i32, y: i32]
+
+main() i32:
+    source: []i32 = [1, 2, 3]
+    destination: []i32 = []i32
+    destination = source
+    return source.len() as i32

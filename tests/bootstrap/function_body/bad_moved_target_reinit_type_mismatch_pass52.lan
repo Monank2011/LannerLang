@@ -1,0 +1,9 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    destination: []i32 = [2]
+    consume(destination)
+    destination = 7
+    consume(destination)
+    return 0

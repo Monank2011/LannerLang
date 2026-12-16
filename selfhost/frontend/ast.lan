@@ -1,0 +1,225 @@
+# Lanner 4.0.0 self-hosted frontend: AST model and parser state.
+#
+# The AST is a flat table of Node records addressed by index (-1 = none). Children are stored in
+# fixed slots and sibling lists are chained through `next`. Slot meaning per category:
+#
+#   Type  : s0 name; flags 1 array, 2 optional, 4 reference, 8 mutable, 16 raw ptr, 32 unsafe fn,
+#           64 has fixed size (num); a fixed-size expr; b generics list
+#   Expr  : s0 str, s1 op, s2 field, s3 elem type, s4 struct name, s5 match kind, s6 binding;
+#           a castType, b left, c right, d callee, e args list, f target, g fields list, h value, i arena
+# Parser.nodeBindingByNode is a parallel analysis table: a non-negative entry identifies the AST
+# node that declares the referenced binding; -1 means the node has no variable-binding identity.
+#   Stmt  : s0 target/loopVar/comptimeName; flags 1 rangeInclusive, 2 takesPayload;
+#           a expr, b declaredType, c assignValue, d iterable, e rangeEnd, f body list, g else list,
+#           h guardCondition, i guardBody, j comptimeValue
+#   Decl  : Function s0 name, flags 1 extern 2 unsafe, a returnType, b params list, f body list
+#           Struct s0 name, flags 1 packed, b fields list      Enum s0 name, b variants list
+#           Comptime a stmt     Static s0 name s1 section, flags 1 mutable 2 threadlocal 4 extern,
+#           num alignment, a type, c value
+import "lexer.lan" as lex
+
+comptime NK_Null = 0
+comptime NK_Type = 1
+comptime NK_Param = 2
+comptime NK_Field = 3
+comptime NK_Variant = 4
+comptime NK_FieldInit = 5
+comptime NK_Program = 6
+
+comptime NK_IntLit = 10
+comptime NK_FloatLit = 11
+comptime NK_StringLit = 12
+comptime NK_BoolLit = 13
+comptime NK_Identifier = 14
+comptime NK_BinaryOp = 15
+comptime NK_UnaryOp = 16
+comptime NK_Call = 17
+comptime NK_FieldAccess = 18
+comptime NK_StructLit = 19
+comptime NK_ArrayLit = 20
+comptime NK_ArenaAlloc = 21
+comptime NK_NoneLit = 22
+comptime NK_OkLit = 23
+comptime NK_ErrLit = 24
+comptime NK_IsMatch = 25
+comptime NK_Cast = 26
+comptime NK_Index = 27
+comptime NK_Slice = 28
+
+comptime NK_ExprStmt = 40
+comptime NK_Assign = 41
+comptime NK_ConstAssign = 42
+comptime NK_Return = 43
+comptime NK_Continue = 44
+comptime NK_Break = 45
+comptime NK_If = 46
+comptime NK_While = 47
+comptime NK_For = 48
+comptime NK_Guard = 49
+comptime NK_ComptimeDecl = 50
+comptime NK_UnsafeBlock = 51
+
+comptime NK_DeclFunction = 60
+comptime NK_DeclStruct = 61
+comptime NK_DeclEnum = 62
+comptime NK_DeclComptime = 63
+comptime NK_DeclStatic = 64
+
+Node[kind: i32, line: i32, col: i32, flags: i32, s0: i32, s1: i32, s2: i32, s3: i32, s4: i32, s5: i32, s6: i32, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32, next: i32, num: i64]
+
+# Error kinds: 1 "Parse error at L:C: msg", 2 "Parse error at L: msg", 3 invalid integer literal,
+# 4 "msg at L:C", 5 "Type error at L:C: msg" (a check-phase rule detected while parsing, worded
+# exactly like the C++ oracle's typecheck phase), 8 compound-assignment target error.
+Parser[lx: lex.Lexer, pos: usize, nodes: []Node, strBytes: []u8, strOff: []usize, strLen: []usize, failed: bool, errKind: i32, errLine: i32, errCol: i32, errMsg: string, errTok: usize, root: i32, sourceNodeCount: usize, nodeTypeByNode: []i32, nodeTypeStateByNode: []i32, nodeBindingByNode: []i32, inferredTypeEvents: []i32, exprDepth: i64, stmtDepth: i64, loopDepth: i64, dumpBudgetLeft: i32, dumpTripKind: i32]
+
+newParser(lx: lex.Lexer) Parser:
+    return Parser[lx: lx, pos: 0, nodes: []Node, strBytes: []u8, strOff: []usize, strLen: []usize, failed: false, errKind: 0, errLine: 0, errCol: 0, errMsg: "", errTok: 0, root: -1, sourceNodeCount: 0, nodeTypeByNode: []i32, nodeTypeStateByNode: []i32, nodeBindingByNode: []i32, inferredTypeEvents: []i32, exprDepth: 0, stmtDepth: 0, loopDepth: 0, dumpBudgetLeft: 0, dumpTripKind: 0]
+
+newNode(ps: &mut Parser, kind: i32, line: i32, col: i32) i32:
+    id: i32 = ps.nodes.len() as i32
+    ps.nodes.push(Node[kind: kind, line: line, col: col, flags: 0, s0: -1, s1: -1, s2: -1, s3: -1, s4: -1, s5: -1, s6: -1, a: -1, b: -1, c: -1, d: -1, e: -1, f: -1, g: -1, h: -1, i: -1, j: -1, next: -1, num: 0])
+    # Parallel type table is indexed by parser node id. State 0 means non-expression or a known
+    # non-value syntax node, state 1 means resolved, state 2 means an expression still unresolved.
+    ps.nodeTypeByNode.push(-1)
+    state: i32 = 0
+    if kind >= NK_IntLit && kind <= NK_Slice:
+        state = 2
+    ps.nodeTypeStateByNode.push(state)
+    # Backend/semantic binding identities are AST-node based; -1 means not resolved as a value binding.
+    ps.nodeBindingByNode.push(-1)
+    return id
+
+# ---- token access -------------------------------------------------------------------------
+
+tokAt(ps: &mut Parser, off: usize) usize:
+    idx: usize = ps.pos + off
+    count: usize = ps.lx.tokens.len()
+    if idx < count:
+        return idx
+    return count - 1
+
+kindAt(ps: &mut Parser, off: usize) u8:
+    return ps.lx.tokens[tokAt(ps, off)].kind
+
+check(ps: &mut Parser, k: u8) bool:
+    return kindAt(ps, 0) == k
+
+isAtEnd(ps: &mut Parser) bool:
+    return kindAt(ps, 0) == TK_EOFToken
+
+advance(ps: &mut Parser) usize:
+    if isAtEnd(ps):
+        return ps.lx.tokens.len() - 1
+    t: usize = ps.pos
+    ps.pos += 1
+    return t
+
+match(ps: &mut Parser, k: u8) bool:
+    if !check(ps, k):
+        return false
+    advance(ps)
+    return true
+
+skipNewlines(ps: &mut Parser):
+    while check(ps, TK_Newline):
+        advance(ps)
+
+tokLine(ps: &mut Parser, ti: usize) i32:
+    return ps.lx.tokens[ti].line
+
+tokCol(ps: &mut Parser, ti: usize) i32:
+    return ps.lx.tokens[ti].col
+
+tokTextIs(ps: &mut Parser, ti: usize, text: string) bool:
+    return matchText(&ps.lx.pool, ps.lx.tokens[ti].textStart, ps.lx.tokens[ti].textLen, text)
+
+# ---- string table -------------------------------------------------------------------------
+
+internRange(ps: &mut Parser, start: usize, size: usize) i32:
+    id: i32 = ps.strOff.len() as i32
+    ps.strOff.push(ps.strBytes.len())
+    ps.strLen.push(size)
+    for k in 0..size:
+        b: u8 = ps.lx.pool[start + k]
+        ps.strBytes.push(b)
+    return id
+
+strFromTok(ps: &mut Parser, ti: usize) i32:
+    return internRange(ps, ps.lx.tokens[ti].textStart, ps.lx.tokens[ti].textLen)
+
+strFromTokDropLast(ps: &mut Parser, ti: usize) i32:
+    return internRange(ps, ps.lx.tokens[ti].textStart, ps.lx.tokens[ti].textLen - 1)
+
+strLit(ps: &mut Parser, text: string) i32:
+    id: i32 = ps.strOff.len() as i32
+    size: usize = stringLen(text)
+    ps.strOff.push(ps.strBytes.len())
+    ps.strLen.push(size)
+    for k in 0..size:
+        ps.strBytes.push(text[k])
+    return id
+
+# ---- errors (first error wins; parsing keeps going harmlessly until the caller checks `failed`) --
+
+recordError(ps: &mut Parser, kind: i32, line: i32, col: i32, msg: string, tok: usize):
+    if ps.failed:
+        return
+    ps.failed = true
+    ps.errKind = kind
+    ps.errLine = line
+    ps.errCol = col
+    ps.errMsg = msg
+    ps.errTok = tok
+
+failHere(ps: &mut Parser, msg: string):
+    t: usize = tokAt(ps, 0)
+    recordError(ps, 1, tokLine(ps, t), tokCol(ps, t), msg, t)
+
+failHereLine(ps: &mut Parser, msg: string):
+    t: usize = tokAt(ps, 0)
+    recordError(ps, 2, tokLine(ps, t), 0, msg, t)
+
+failAtLine(ps: &mut Parser, line: i32, msg: string):
+    recordError(ps, 2, line, 0, msg, 0)
+
+# A check-phase rule that parsing itself enforces (stack safety): the wording and location
+# format match the C++ oracle's typecheck phase, not its parser phase.
+failTypeHere(ps: &mut Parser, msg: string):
+    t: usize = tokAt(ps, 0)
+    recordError(ps, 5, tokLine(ps, t), tokCol(ps, t), msg, t)
+
+failTok(ps: &mut Parser, kind: i32, ti: usize, msg: string):
+    recordError(ps, kind, tokLine(ps, ti), tokCol(ps, ti), msg, ti)
+
+# Soft keywords (`packed`, `align`, `section`, `threadLocal`, `fn`) are ordinary names wherever a name is expected.
+isNameKind(k: u8) bool:
+    return k == TK_Identifier || k == TK_Packed || k == TK_Align || k == TK_Section || k == TK_ThreadLocal || k == TK_Fn
+
+checkName(ps: &mut Parser, off: usize) bool:
+    return isNameKind(kindAt(ps, off))
+
+expectName(ps: &mut Parser, msg: string) usize:
+    if checkName(ps, 0):
+        return advance(ps)
+    failHere(ps, msg)
+    return tokAt(ps, 0)
+
+# A synthesized `void` type for functions that omit their return type.
+newVoidType(ps: &mut Parser) i32:
+    t: usize = tokAt(ps, 0)
+    n: i32 = newNode(ps, NK_Type, tokLine(ps, t), tokCol(ps, t))
+    ps.nodes[n as usize].s0 = strLit(ps, "void")
+    return n
+
+expect(ps: &mut Parser, k: u8, msg: string) usize:
+    if check(ps, k):
+        return advance(ps)
+    failHere(ps, msg)
+    return tokAt(ps, 0)
+
+# Appends `id` to the list whose head/tail the caller tracks; returns the (possibly new) head.
+link(ps: &mut Parser, head: i32, tail: i32, id: i32) i32:
+    if head < 0:
+        return id
+    ps.nodes[tail as usize].next = id
+    return head

@@ -1,0 +1,11 @@
+# A second namespaced module with the SAME function names as `counter`.
+Counter[size: i32]
+
+size(c: &Counter) i32:
+    return c.size * 1000
+
+reset(c: &mut Counter):
+    c.size = 99
+
+make() Counter:
+    return Counter[size: 7]

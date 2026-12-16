@@ -1,0 +1,955 @@
+# Lanner 4.0.0 self-hosted frontend: parser.
+# A faithful port of src/parser/parser.cpp, including its position quirks (for example an
+# identifier's column is read *after* advancing). Differential-tested through `--dump-ast`.
+import "ast.lan"
+
+# ---- literals -----------------------------------------------------------------------------------
+
+digitValue(c: u8) u64:
+    if c >= 48 && c <= 57:
+        return (c - 48) as u64
+    if c >= 97 && c <= 102:
+        return (c - 87) as u64
+    if c >= 65 && c <= 70:
+        return (c - 55) as u64
+    return 99
+
+parseUnsignedLiteral(ps: &mut Parser, ti: usize) u64:
+    start: usize = ps.lx.tokens[ti].textStart
+    size: usize = ps.lx.tokens[ti].textLen
+    base: u64 = 10
+    first: usize = 0
+    if size > 2 && ps.lx.pool[start] == 48:
+        c1: u8 = ps.lx.pool[start + 1]
+        if c1 == 120 || c1 == 88:
+            base = 16
+            first = 2
+        elif c1 == 98 || c1 == 66:
+            base = 2
+            first = 2
+    maxValue: u64 = 0xFFFFFFFFFFFFFFFF
+    value: u64 = 0
+    ok: bool = size > first
+    for k in first..size:
+        d: u64 = digitValue(ps.lx.pool[start + k])
+        if d >= base:
+            ok = false
+            break
+        if value > (maxValue - d) / base:
+            ok = false
+            break
+        value = value * base + d
+    if !ok:
+        failTok(ps, 3, ti, "")
+    return value
+
+# ---- clone of side-effect-free places (compound assignment) -------------------------------------
+
+clonePlace(ps: &mut Parser, id: i32) i32:
+    if id < 0:
+        return -1
+    kind: i32 = ps.nodes[id as usize].kind
+    if kind != NK_IntLit && kind != NK_FloatLit && kind != NK_BoolLit && kind != NK_Identifier && kind != NK_BinaryOp && kind != NK_UnaryOp && kind != NK_FieldAccess && kind != NK_Index && kind != NK_Cast:
+        return -1
+    c: i32 = newNode(ps, kind, ps.nodes[id as usize].line, ps.nodes[id as usize].col)
+    ps.nodes[c as usize].s0 = ps.nodes[id as usize].s0
+    ps.nodes[c as usize].s1 = ps.nodes[id as usize].s1
+    ps.nodes[c as usize].s2 = ps.nodes[id as usize].s2
+    if ps.nodes[id as usize].a >= 0:
+        t: i32 = cloneType(ps, ps.nodes[id as usize].a)
+        if t < 0:
+            return -1
+        ps.nodes[c as usize].a = t
+    if ps.nodes[id as usize].b >= 0:
+        x: i32 = clonePlace(ps, ps.nodes[id as usize].b)
+        if x < 0:
+            return -1
+        ps.nodes[c as usize].b = x
+    if ps.nodes[id as usize].c >= 0:
+        x2: i32 = clonePlace(ps, ps.nodes[id as usize].c)
+        if x2 < 0:
+            return -1
+        ps.nodes[c as usize].c = x2
+    if ps.nodes[id as usize].d >= 0:
+        x3: i32 = clonePlace(ps, ps.nodes[id as usize].d)
+        if x3 < 0:
+            return -1
+        ps.nodes[c as usize].d = x3
+    if ps.nodes[id as usize].f >= 0:
+        x4: i32 = clonePlace(ps, ps.nodes[id as usize].f)
+        if x4 < 0:
+            return -1
+        ps.nodes[c as usize].f = x4
+    if ps.nodes[id as usize].h >= 0:
+        x5: i32 = clonePlace(ps, ps.nodes[id as usize].h)
+        if x5 < 0:
+            return -1
+        ps.nodes[c as usize].h = x5
+    head: i32 = -1
+    tail: i32 = -1
+    cur: i32 = ps.nodes[id as usize].e
+    while cur >= 0:
+        ca: i32 = clonePlace(ps, cur)
+        if ca < 0:
+            return -1
+        head = link(ps, head, tail, ca)
+        tail = ca
+        cur = ps.nodes[cur as usize].next
+    ps.nodes[c as usize].e = head
+    return c
+
+cloneType(ps: &mut Parser, id: i32) i32:
+    if id < 0:
+        return -1
+    c: i32 = newNode(ps, NK_Type, ps.nodes[id as usize].line, ps.nodes[id as usize].col)
+    ps.nodes[c as usize].s0 = ps.nodes[id as usize].s0
+    ps.nodes[c as usize].flags = ps.nodes[id as usize].flags
+    ps.nodes[c as usize].num = ps.nodes[id as usize].num
+    if ps.nodes[id as usize].a >= 0:
+        x: i32 = clonePlace(ps, ps.nodes[id as usize].a)
+        if x < 0:
+            return -1
+        ps.nodes[c as usize].a = x
+    head: i32 = -1
+    tail: i32 = -1
+    cur: i32 = ps.nodes[id as usize].b
+    while cur >= 0:
+        g: i32 = cloneType(ps, cur)
+        if g < 0:
+            return -1
+        head = link(ps, head, tail, g)
+        tail = g
+        cur = ps.nodes[cur as usize].next
+    ps.nodes[c as usize].b = head
+    return c
+
+# ---- types --------------------------------------------------------------------------------------
+
+parseType(ps: &mut Parser) i32:
+    t0: usize = tokAt(ps, 0)
+    n: i32 = newNode(ps, NK_Type, tokLine(ps, t0), tokCol(ps, t0))
+    nn: usize = n as usize
+    if match(ps, TK_Ampersand):
+        ps.nodes[nn].flags |= 4
+        if match(ps, TK_Mut):
+            ps.nodes[nn].flags |= 8
+    elif match(ps, TK_Star):
+        ps.nodes[nn].flags |= 16
+        if match(ps, TK_Mut):
+            ps.nodes[nn].flags |= 8
+    if check(ps, TK_Unsafe):
+        advance(ps)
+        if !check(ps, TK_Fn):
+            failHere(ps, "expected 'fn' after 'unsafe' in function-pointer type")
+            return n
+        ps.nodes[nn].flags |= 32
+    if match(ps, TK_Fn):
+        ps.nodes[nn].s0 = strLit(ps, "fn")
+        expect(ps, TK_LParen, "expected '(' after fn in function-pointer type")
+        head: i32 = -1
+        tail: i32 = -1
+        if !match(ps, TK_RParen):
+            while !ps.failed:
+                g: i32 = parseType(ps)
+                head = link(ps, head, tail, g)
+                tail = g
+                if match(ps, TK_RParen):
+                    break
+                expect(ps, TK_Comma, "expected ',' between function-pointer parameters")
+        ret: i32 = parseType(ps)
+        head = link(ps, head, tail, ret)
+        ps.nodes[nn].b = head
+        return n
+    if match(ps, TK_LBracket):
+        ps.nodes[nn].flags |= 1
+        if !match(ps, TK_RBracket):
+            if check(ps, TK_IntLiteral):
+                st: usize = advance(ps)
+                v: u64 = parseUnsignedLiteral(ps, st)
+                ps.nodes[nn].flags |= 64
+                ps.nodes[nn].num = v as i64
+            else:
+                sizeExpr: i32 = parseExpr(ps)
+                ps.nodes[nn].a = sizeExpr
+            expect(ps, TK_RBracket, "expected ']' after fixed array size")
+    nameTok: usize = expectName(ps, "expected type name")
+    ps.nodes[nn].s0 = strFromTok(ps, nameTok)
+    if match(ps, TK_LBracket):
+        if check(ps, TK_RBracket):
+            failHereLine(ps, "empty generic argument list")
+            return n
+        gh: i32 = -1
+        gt: i32 = -1
+        while !ps.failed:
+            g2: i32 = parseType(ps)
+            gh = link(ps, gh, gt, g2)
+            gt = g2
+            if match(ps, TK_RBracket):
+                break
+            expect(ps, TK_Comma, "expected ',' in generic type arguments")
+        ps.nodes[nn].b = gh
+    if match(ps, TK_Question):
+        ps.nodes[nn].flags |= 2
+    return n
+
+# ---- expressions --------------------------------------------------------------------------------
+
+# Expression shape is no longer bounded here: the C++ oracle's per-node walker runs in the
+# check phase, and the native shape walker in bodycheck.lan mirrors it node for node (same
+# traversal order, same 4096 budget, same first-error location). The five grammar guards
+# below still mirror the oracle parser's kMaxExprDepth exactly.
+
+parseExpr(ps: &mut Parser) i32:
+    return parseIsExpr(ps)
+
+parseIsExpr(ps: &mut Parser) i32:
+    ps.exprDepth = ps.exprDepth + 1
+    if ps.exprDepth > 2048:
+        ps.exprDepth = ps.exprDepth - 1
+        failHere(ps, "expression nesting is too deep")
+        return 0
+    r: i32 = parseIsExprImpl(ps)
+    ps.exprDepth = ps.exprDepth - 1
+    return r
+
+parseIsExprImpl(ps: &mut Parser) i32:
+    left: i32 = parseBinary(ps, 0)
+    if !match(ps, TK_Is):
+        return left
+    e: i32 = newNode(ps, NK_IsMatch, ps.nodes[left as usize].line, ps.nodes[left as usize].col)
+    ps.nodes[e as usize].b = left
+    if check(ps, TK_Ok) || check(ps, TK_Err) || check(ps, TK_Some):
+        kt: usize = advance(ps)
+        ps.nodes[e as usize].s5 = strFromTok(ps, kt)
+    else:
+        failHereLine(ps, "expected Ok, Err, or Some after 'is'")
+    expect(ps, TK_LParen, "expected '(' after match kind")
+    bt: usize = expectName(ps, "expected binding name")
+    ps.nodes[e as usize].s6 = strFromTok(ps, bt)
+    expect(ps, TK_RParen, "expected ')' after binding name")
+    return e
+
+# Precedence is looked up from the token *text* (like the C++ parser), whatever the token kind.
+binaryPrecedence(ps: &mut Parser, ti: usize) i32:
+    size: usize = ps.lx.tokens[ti].textLen
+    if size == 0 || size > 2:
+        return -1
+    if tokTextIs(ps, ti, "||"):
+        return 1
+    if tokTextIs(ps, ti, "&&"):
+        return 2
+    if tokTextIs(ps, ti, "==") || tokTextIs(ps, ti, "!="):
+        return 3
+    if tokTextIs(ps, ti, "<") || tokTextIs(ps, ti, ">") || tokTextIs(ps, ti, "<=") || tokTextIs(ps, ti, ">="):
+        return 4
+    if tokTextIs(ps, ti, "|"):
+        return 5
+    if tokTextIs(ps, ti, "^"):
+        return 6
+    if tokTextIs(ps, ti, "&"):
+        return 7
+    if tokTextIs(ps, ti, "<<") || tokTextIs(ps, ti, ">>"):
+        return 8
+    if tokTextIs(ps, ti, "+") || tokTextIs(ps, ti, "-"):
+        return 9
+    if tokTextIs(ps, ti, "*") || tokTextIs(ps, ti, "/") || tokTextIs(ps, ti, "%"):
+        return 10
+    return -1
+
+parseBinary(ps: &mut Parser, minPrec: i32) i32:
+    ps.exprDepth = ps.exprDepth + 1
+    if ps.exprDepth > 2048:
+        ps.exprDepth = ps.exprDepth - 1
+        failHere(ps, "expression nesting is too deep")
+        return 0
+    r: i32 = parseBinaryImpl(ps, minPrec)
+    ps.exprDepth = ps.exprDepth - 1
+    return r
+
+parseBinaryImpl(ps: &mut Parser, minPrec: i32) i32:
+    left: i32 = parseCast(ps)
+    while !ps.failed:
+        ti: usize = tokAt(ps, 0)
+        prec: i32 = binaryPrecedence(ps, ti)
+        if prec < minPrec || prec == -1:
+            break
+        opTok: usize = advance(ps)
+        opStr: i32 = strFromTok(ps, opTok)
+        right: i32 = parseBinary(ps, prec + 1)
+        e: i32 = newNode(ps, NK_BinaryOp, ps.nodes[left as usize].line, ps.nodes[left as usize].col)
+        ps.nodes[e as usize].s1 = opStr
+        ps.nodes[e as usize].b = left
+        ps.nodes[e as usize].c = right
+        left = e
+    return left
+
+# `as` binds looser than unary operators and tighter than binary ones, as in Rust and C:
+# `-x as i64` is `(-x) as i64`, `*p as u64` is `(*p) as u64`, and `a + b as i64` is `a + (b as i64)`.
+parseCast(ps: &mut Parser) i32:
+    expr: i32 = parseUnary(ps)
+    while !ps.failed && match(ps, TK_As):
+        e5: i32 = newNode(ps, NK_Cast, ps.nodes[expr as usize].line, ps.nodes[expr as usize].col)
+        ps.nodes[e5 as usize].h = expr
+        ct: i32 = parseType(ps)
+        ps.nodes[e5 as usize].a = ct
+        expr = e5
+    return expr
+
+parseUnary(ps: &mut Parser) i32:
+    ps.exprDepth = ps.exprDepth + 1
+    if ps.exprDepth > 2048:
+        ps.exprDepth = ps.exprDepth - 1
+        failHere(ps, "expression nesting is too deep")
+        return 0
+    r: i32 = parseUnaryImpl(ps)
+    ps.exprDepth = ps.exprDepth - 1
+    return r
+
+parseUnaryImpl(ps: &mut Parser) i32:
+    if check(ps, TK_Ampersand) || check(ps, TK_Star) || check(ps, TK_Minus) || check(ps, TK_Plus) || check(ps, TK_Bang) || check(ps, TK_Tilde):
+        tok: usize = advance(ps)
+        e: i32 = newNode(ps, NK_UnaryOp, tokLine(ps, tok), tokCol(ps, tok))
+        ps.nodes[e as usize].s1 = strFromTok(ps, tok)
+        if ps.lx.tokens[tok].kind == TK_Ampersand:
+            if match(ps, TK_Mut):
+                ps.nodes[e as usize].s1 = strLit(ps, "&mut")
+            elif check(ps, TK_Identifier) && tokTextIs(ps, tokAt(ps, 0), "raw"):
+                advance(ps)
+                ps.nodes[e as usize].s1 = strLit(ps, "&raw")
+        v: i32 = parseUnary(ps)
+        ps.nodes[e as usize].h = v
+        return e
+    return parsePostfix(ps)
+
+parsePostfix(ps: &mut Parser) i32:
+    ps.exprDepth = ps.exprDepth + 1
+    if ps.exprDepth > 2048:
+        ps.exprDepth = ps.exprDepth - 1
+        failHere(ps, "expression nesting is too deep")
+        return 0
+    r: i32 = parsePostfixImpl(ps)
+    ps.exprDepth = ps.exprDepth - 1
+    return r
+
+parsePostfixImpl(ps: &mut Parser) i32:
+    expr: i32 = parsePrimary(ps)
+    while !ps.failed:
+        eline: i32 = ps.nodes[expr as usize].line
+        ecol: i32 = ps.nodes[expr as usize].col
+        if match(ps, TK_Dot):
+            e: i32 = newNode(ps, NK_FieldAccess, eline, ecol)
+            ps.nodes[e as usize].f = expr
+            ft: usize = expectName(ps, "expected field name after '.'")
+            ps.nodes[e as usize].s2 = strFromTok(ps, ft)
+            expr = e
+        elif match(ps, TK_LParen):
+            e2: i32 = newNode(ps, NK_Call, eline, ecol)
+            ps.nodes[e2 as usize].d = expr
+            head: i32 = -1
+            tail: i32 = -1
+            if !match(ps, TK_RParen):
+                while !ps.failed:
+                    a: i32 = parseExpr(ps)
+                    head = link(ps, head, tail, a)
+                    tail = a
+                    if match(ps, TK_RParen):
+                        break
+                    expect(ps, TK_Comma, "expected ',' between arguments")
+            ps.nodes[e2 as usize].e = head
+            expr = e2
+        elif match(ps, TK_LBracket):
+            e3: i32 = newNode(ps, NK_Index, eline, ecol)
+            ps.nodes[e3 as usize].f = expr
+            first: i32 = -1
+            if !check(ps, TK_Colon):
+                first = parseExpr(ps)
+            if match(ps, TK_Colon):
+                ps.nodes[e3 as usize].kind = NK_Slice
+                if first < 0:
+                    first = newNode(ps, NK_Null, 0, 0)
+                second: i32 = -1
+                if !check(ps, TK_RBracket):
+                    second = parseExpr(ps)
+                else:
+                    second = newNode(ps, NK_Null, 0, 0)
+                ps.nodes[first as usize].next = second
+                ps.nodes[e3 as usize].e = first
+                expect(ps, TK_RBracket, "expected ']' after slice")
+            else:
+                if first < 0:
+                    failAtLine(ps, eline, "slice or index expression expected")
+                    return e3
+                ps.nodes[e3 as usize].e = first
+                expect(ps, TK_RBracket, "expected ']' after index")
+            expr = e3
+        elif match(ps, TK_In):
+            e4: i32 = newNode(ps, NK_ArenaAlloc, eline, ecol)
+            ps.nodes[e4 as usize].h = expr
+            ar: i32 = parseExpr(ps)
+            ps.nodes[e4 as usize].i = ar
+            expr = e4
+        else:
+            break
+    return expr
+
+parsePrimary(ps: &mut Parser) i32:
+    ps.exprDepth = ps.exprDepth + 1
+    if ps.exprDepth > 2048:
+        ps.exprDepth = ps.exprDepth - 1
+        failHere(ps, "expression nesting is too deep")
+        return 0
+    r: i32 = parsePrimaryImpl(ps)
+    ps.exprDepth = ps.exprDepth - 1
+    return r
+
+parsePrimaryImpl(ps: &mut Parser) i32:
+    line: i32 = tokLine(ps, tokAt(ps, 0))
+    if check(ps, TK_IntLiteral) || check(ps, TK_FloatLiteral):
+        kind: i32 = NK_FloatLit
+        if check(ps, TK_IntLiteral):
+            kind = NK_IntLit
+        e: i32 = newNode(ps, kind, line, tokCol(ps, tokAt(ps, 0)))
+        t: usize = advance(ps)
+        ps.nodes[e as usize].s0 = strFromTok(ps, t)
+        return e
+    if check(ps, TK_StringLiteral):
+        e2: i32 = newNode(ps, NK_StringLit, line, tokCol(ps, tokAt(ps, 0)))
+        t2: usize = advance(ps)
+        ps.nodes[e2 as usize].s0 = strFromTok(ps, t2)
+        return e2
+    if check(ps, TK_True) || check(ps, TK_False):
+        e3: i32 = newNode(ps, NK_BoolLit, line, tokCol(ps, tokAt(ps, 0)))
+        t3: usize = advance(ps)
+        ps.nodes[e3 as usize].s0 = strFromTok(ps, t3)
+        return e3
+    if match(ps, TK_Null):
+        e4: i32 = newNode(ps, NK_NoneLit, line, tokCol(ps, tokAt(ps, 0)))
+        ps.nodes[e4 as usize].s0 = strLit(ps, "null")
+        return e4
+    if match(ps, TK_None):
+        return newNode(ps, NK_NoneLit, line, tokCol(ps, tokAt(ps, 0)))
+    if check(ps, TK_Ok) || check(ps, TK_Err):
+        isOk: bool = check(ps, TK_Ok)
+        advance(ps)
+        expect(ps, TK_LParen, "expected '(' after Ok/Err")
+        kind2: i32 = NK_ErrLit
+        if isOk:
+            kind2 = NK_OkLit
+        e5: i32 = newNode(ps, kind2, line, tokCol(ps, ps.pos - 1))
+        v: i32 = parseExpr(ps)
+        ps.nodes[e5 as usize].h = v
+        expect(ps, TK_RParen, "expected ')' after Ok/Err value")
+        return e5
+    if match(ps, TK_LBracket):
+        e6: i32 = newNode(ps, NK_ArrayLit, line, tokCol(ps, tokAt(ps, 0)))
+        if match(ps, TK_RBracket):
+            et: usize = expectName(ps, "expected element type after '[]'")
+            ps.nodes[e6 as usize].s3 = strFromTok(ps, et)
+            return e6
+        head: i32 = -1
+        tail: i32 = -1
+        while !ps.failed:
+            a: i32 = parseExpr(ps)
+            head = link(ps, head, tail, a)
+            tail = a
+            if match(ps, TK_RBracket):
+                break
+            expect(ps, TK_Comma, "expected ',' in array literal")
+        ps.nodes[e6 as usize].e = head
+        return e6
+    if match(ps, TK_LParen):
+        inner: i32 = parseExpr(ps)
+        expect(ps, TK_RParen, "expected ')' to close expression")
+        return inner
+    if checkName(ps, 0):
+        nameTok: usize = advance(ps)
+        if check(ps, TK_LBracket) && checkName(ps, 1) && kindAt(ps, 2) == TK_Colon:
+            advance(ps)
+            e7: i32 = newNode(ps, NK_StructLit, line, tokCol(ps, tokAt(ps, 0)))
+            ps.nodes[e7 as usize].s4 = strFromTok(ps, nameTok)
+            fh: i32 = -1
+            ft: i32 = -1
+            if !match(ps, TK_RBracket):
+                while !ps.failed:
+                    fieldTok: usize = expectName(ps, "expected field name")
+                    expect(ps, TK_Colon, "expected ':' after field name")
+                    value: i32 = parseExpr(ps)
+                    fi: i32 = newNode(ps, NK_FieldInit, 0, 0)
+                    ps.nodes[fi as usize].s0 = strFromTok(ps, fieldTok)
+                    ps.nodes[fi as usize].a = value
+                    fh = link(ps, fh, ft, fi)
+                    ft = fi
+                    if match(ps, TK_RBracket):
+                        break
+                    expect(ps, TK_Comma, "expected ',' between fields")
+            ps.nodes[e7 as usize].g = fh
+            return e7
+        e8: i32 = newNode(ps, NK_Identifier, line, tokCol(ps, tokAt(ps, 0)))
+        ps.nodes[e8 as usize].s0 = strFromTok(ps, nameTok)
+        return e8
+    failHere(ps, "unexpected token")
+    return newNode(ps, NK_Identifier, line, 1)
+
+# ---- statements ---------------------------------------------------------------------------------
+
+parseBlock(ps: &mut Parser) i32:
+    expect(ps, TK_Newline, "expected newline before indented block")
+    expect(ps, TK_NewlineIndent, "expected an indented block")
+    head: i32 = -1
+    tail: i32 = -1
+    skipNewlines(ps)
+    while !check(ps, TK_NewlineDedent) && !isAtEnd(ps) && !ps.failed:
+        s: i32 = parseStmt(ps)
+        head = link(ps, head, tail, s)
+        tail = s
+        skipNewlines(ps)
+    expect(ps, TK_NewlineDedent, "expected dedent to close block")
+    return head
+
+simpleStmt(ps: &mut Parser, kind: i32) i32:
+    tok: usize = advance(ps)
+    return newNode(ps, kind, tokLine(ps, tok), tokCol(ps, tok))
+
+parseStmt(ps: &mut Parser) i32:
+    ps.stmtDepth = ps.stmtDepth + 1
+    if ps.stmtDepth > 8192:
+        ps.stmtDepth = ps.stmtDepth - 1
+        # Stack-safety backstop for the native parser only (8192 levels of parser recursion
+        # stay well inside the raised 64 MiB stack budget). The user-visible rule - 1024
+        # levels, `Type error at L:C: statement nesting is too deep` - is enforced in the
+        # check phase (bodycheck.lan), exactly where the oracle enforces it, so --check and
+        # --dump-ast agree with the oracle up to the shared 8192-node dump budget.
+        failTypeHere(ps, "statement nesting is too deep")
+        return 0
+    r: i32 = parseStmtImpl(ps)
+    ps.stmtDepth = ps.stmtDepth - 1
+    return r
+
+parseStmtImpl(ps: &mut Parser) i32:
+    if check(ps, TK_Take):
+        takeTok: usize = advance(ps)
+        cond: i32 = parseExpr(ps)
+        if cond < 0 || ps.nodes[cond as usize].kind != NK_IsMatch:
+            failTok(ps, 2, takeTok, "'take' requires a tagged payload match")
+            return -1
+        expect(ps, TK_Arrow, "expected '->' after taken payload match")
+        g: i32 = newNode(ps, NK_Guard, tokLine(ps, takeTok), tokCol(ps, takeTok))
+        ps.nodes[g as usize].flags |= 2
+        ps.nodes[g as usize].h = cond
+        body: i32 = parseStmt(ps)
+        ps.nodes[g as usize].i = body
+        return g
+    if check(ps, TK_Unsafe):
+        return parseUnsafeBlock(ps)
+    if check(ps, TK_If):
+        return parseIfStmt(ps)
+    if check(ps, TK_While):
+        return parseWhileStmt(ps)
+    if check(ps, TK_For):
+        return parseForStmt(ps)
+    if check(ps, TK_Comptime):
+        return parseComptimeDecl(ps)
+    if check(ps, TK_Const):
+        advance(ps)
+        return parseAssignmentOrExpr(ps, true)
+    if check(ps, TK_Return):
+        s: i32 = simpleStmt(ps, NK_Return)
+        if !check(ps, TK_Newline) && !check(ps, TK_NewlineDedent) && !check(ps, TK_EOFToken):
+            x: i32 = parseExpr(ps)
+            ps.nodes[s as usize].a = x
+        return s
+    if check(ps, TK_Continue):
+        return simpleStmt(ps, NK_Continue)
+    if check(ps, TK_Break):
+        return simpleStmt(ps, NK_Break)
+    return parseAssignmentOrExpr(ps, false)
+
+parseUnsafeBlock(ps: &mut Parser) i32:
+    s: i32 = simpleStmt(ps, NK_UnsafeBlock)
+    expect(ps, TK_Colon, "expected ':' after unsafe")
+    b: i32 = parseBlock(ps)
+    ps.nodes[s as usize].f = b
+    return s
+
+parseIfStmt(ps: &mut Parser) i32:
+    s: i32 = simpleStmt(ps, NK_If)
+    cond: i32 = parseExpr(ps)
+    ps.nodes[s as usize].a = cond
+    expect(ps, TK_Colon, "expected ':' after if condition")
+    body: i32 = parseBlock(ps)
+    ps.nodes[s as usize].f = body
+    if check(ps, TK_Identifier) && tokTextIs(ps, tokAt(ps, 0), "elif"):
+        nested: i32 = parseIfStmt(ps)
+        # NK_If flag bit 0 records that g is an else-if chain node, not an ordinary else block.
+        ps.nodes[s as usize].flags |= 1
+        ps.nodes[s as usize].g = nested
+    elif match(ps, TK_Else):
+        if check(ps, TK_If):
+            nested2: i32 = parseIfStmt(ps)
+            ps.nodes[s as usize].flags |= 1
+            ps.nodes[s as usize].g = nested2
+        else:
+            expect(ps, TK_Colon, "expected ':' after else")
+            eb: i32 = parseBlock(ps)
+            ps.nodes[s as usize].g = eb
+    return s
+
+# Loop nesting is bounded explicitly, like the oracle's flow pass: the body checker's loop
+# analysis still explores a small state lattice per level (entry/fall-through/carry/backedge
+# modes), so v12 lifts the shared limit from 9 to 12 with the memo active - measured: depth
+# 12 checks in about 5 s, deeper nests would exceed the bounded-work budget - and the
+# bounded-work budget in the body checker remains the fail-closed backstop.
+parseWhileCheck(ps: &mut Parser) bool:
+    if ps.loopDepth >= 12:
+        failTypeHere(ps, "loop nesting is too deep (limit 12)")
+        return false
+    return true
+
+parseWhileStmt(ps: &mut Parser) i32:
+    if !parseWhileCheck(ps):
+        return 0
+    ps.loopDepth = ps.loopDepth + 1
+    r: i32 = parseWhileStmtInner(ps)
+    ps.loopDepth = ps.loopDepth - 1
+    return r
+
+parseWhileStmtInner(ps: &mut Parser) i32:
+    s: i32 = simpleStmt(ps, NK_While)
+    cond: i32 = parseExpr(ps)
+    ps.nodes[s as usize].a = cond
+    expect(ps, TK_Colon, "expected ':' after while condition")
+    body: i32 = parseBlock(ps)
+    ps.nodes[s as usize].f = body
+    return s
+
+parseForStmt(ps: &mut Parser) i32:
+    if !parseWhileCheck(ps):
+        return 0
+    ps.loopDepth = ps.loopDepth + 1
+    r: i32 = parseForStmtInner(ps)
+    ps.loopDepth = ps.loopDepth - 1
+    return r
+
+parseForStmtInner(ps: &mut Parser) i32:
+    s: i32 = simpleStmt(ps, NK_For)
+    lv: usize = expectName(ps, "expected loop variable")
+    ps.nodes[s as usize].s0 = strFromTok(ps, lv)
+    expect(ps, TK_In, "expected 'in' in for loop")
+    it: i32 = parseExpr(ps)
+    ps.nodes[s as usize].d = it
+    if check(ps, TK_DotDot) || check(ps, TK_DotDotEq):
+        rt: usize = advance(ps)
+        if ps.lx.tokens[rt].kind == TK_DotDotEq:
+            ps.nodes[s as usize].flags |= 1
+        re: i32 = parseExpr(ps)
+        ps.nodes[s as usize].e = re
+    expect(ps, TK_Colon, "expected ':' before for body")
+    body: i32 = parseBlock(ps)
+    ps.nodes[s as usize].f = body
+    return s
+
+parseComptimeDecl(ps: &mut Parser) i32:
+    s: i32 = simpleStmt(ps, NK_ComptimeDecl)
+    nt: usize = expectName(ps, "expected name after 'comptime'")
+    ps.nodes[s as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_Equals, "expected '=' in comptime declaration")
+    v: i32 = parseExpr(ps)
+    ps.nodes[s as usize].j = v
+    return s
+
+makeCompoundBinary(ps: &mut Parser, opTok: usize, line: i32, col: i32, lhs: i32) i32:
+    bin: i32 = newNode(ps, NK_BinaryOp, line, col)
+    ps.nodes[bin as usize].s1 = strFromTokDropLast(ps, opTok)
+    ps.nodes[bin as usize].b = lhs
+    rhs: i32 = parseExpr(ps)
+    ps.nodes[bin as usize].c = rhs
+    return bin
+
+parseAssignmentOrExpr(ps: &mut Parser, isConst: bool) i32:
+    line: i32 = tokLine(ps, tokAt(ps, 0))
+    if isConst && !checkName(ps, 0):
+        failHereLine(ps, "expected name after 'const'")
+        return newNode(ps, NK_ExprStmt, line, 1)
+    if !isConst && checkName(ps, 0) && kindAt(ps, 1) == TK_CompoundAssign:
+        s: i32 = newNode(ps, NK_Assign, line, tokCol(ps, tokAt(ps, 0)))
+        nameTok: usize = advance(ps)
+        ps.nodes[s as usize].s0 = strFromTok(ps, nameTok)
+        opTok: usize = advance(ps)
+        lhs: i32 = newNode(ps, NK_Identifier, tokLine(ps, nameTok), tokCol(ps, nameTok))
+        ps.nodes[lhs as usize].s0 = strFromTok(ps, nameTok)
+        bin: i32 = makeCompoundBinary(ps, opTok, tokLine(ps, nameTok), tokCol(ps, nameTok), lhs)
+        ps.nodes[s as usize].c = bin
+        return s
+    if checkName(ps, 0):
+        typed: bool = kindAt(ps, 1) == TK_Colon
+        plain: bool = kindAt(ps, 1) == TK_Equals
+        if plain || typed || isConst:
+            kind: i32 = NK_Assign
+            if isConst:
+                kind = NK_ConstAssign
+            s2: i32 = newNode(ps, kind, line, tokCol(ps, tokAt(ps, 0)))
+            tt: usize = advance(ps)
+            ps.nodes[s2 as usize].s0 = strFromTok(ps, tt)
+            if match(ps, TK_Colon):
+                dt: i32 = parseType(ps)
+                ps.nodes[s2 as usize].b = dt
+            expect(ps, TK_Equals, "expected '=' in assignment")
+            v: i32 = parseExpr(ps)
+            ps.nodes[s2 as usize].c = v
+            return s2
+    target: i32 = parseExpr(ps)
+    if !isConst && check(ps, TK_CompoundAssign):
+        opTok2: usize = advance(ps)
+        lhs2: i32 = clonePlace(ps, target)
+        if lhs2 < 0:
+            failTok(ps, 8, opTok2, "")
+            return target
+        bin2: i32 = makeCompoundBinary(ps, opTok2, ps.nodes[target as usize].line, ps.nodes[target as usize].col, lhs2)
+        s3: i32 = newNode(ps, NK_Assign, line, ps.nodes[target as usize].col)
+        ps.nodes[s3 as usize].a = target
+        ps.nodes[s3 as usize].c = bin2
+        return s3
+    if !isConst && match(ps, TK_Equals):
+        s4: i32 = newNode(ps, NK_Assign, line, ps.nodes[target as usize].col)
+        ps.nodes[s4 as usize].a = target
+        v2: i32 = parseExpr(ps)
+        ps.nodes[s4 as usize].c = v2
+        return s4
+    return parseStmtOrGuardTail(ps, target)
+
+parseStmtOrGuardTail(ps: &mut Parser, e: i32) i32:
+    if match(ps, TK_Arrow):
+        g: i32 = newNode(ps, NK_Guard, ps.nodes[e as usize].line, ps.nodes[e as usize].col)
+        ps.nodes[g as usize].h = e
+        body: i32 = parseStmt(ps)
+        ps.nodes[g as usize].i = body
+        return g
+    s: i32 = newNode(ps, NK_ExprStmt, ps.nodes[e as usize].line, ps.nodes[e as usize].col)
+    ps.nodes[s as usize].a = e
+    return s
+
+# ---- declarations -------------------------------------------------------------------------------
+
+parseParams(ps: &mut Parser, fn: i32, between: string):
+    head: i32 = -1
+    tail: i32 = -1
+    if !match(ps, TK_RParen):
+        while !ps.failed:
+            nt: usize = expectName(ps, "expected parameter name")
+            p: i32 = newNode(ps, NK_Param, 0, 0)
+            ps.nodes[p as usize].s0 = strFromTok(ps, nt)
+            expect(ps, TK_Colon, "expected ':' after parameter name")
+            ty: i32 = parseType(ps)
+            ps.nodes[p as usize].a = ty
+            head = link(ps, head, tail, p)
+            tail = p
+            if match(ps, TK_RParen):
+                break
+            expect(ps, TK_Comma, between)
+    ps.nodes[fn as usize].b = head
+
+parseExternFunction(ps: &mut Parser) i32:
+    et: usize = advance(ps)
+    fn: i32 = newNode(ps, NK_DeclFunction, tokLine(ps, et), tokCol(ps, et))
+    ps.nodes[fn as usize].flags = 1
+    if match(ps, TK_Unsafe):
+        ps.nodes[fn as usize].flags |= 2
+    nt: usize = expectName(ps, "expected extern function name")
+    ps.nodes[fn as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_LParen, "expected '(' after extern function name")
+    parseParams(ps, fn, "expected ',' between extern parameters")
+    rt: i32 = -1
+    if check(ps, TK_Newline) || isAtEnd(ps):
+        rt = newVoidType(ps)
+    else:
+        rt = parseType(ps)
+    ps.nodes[fn as usize].a = rt
+    return fn
+
+parseFunctionDecl(ps: &mut Parser) i32:
+    isUnsafe: bool = match(ps, TK_Unsafe)
+    t0: usize = tokAt(ps, 0)
+    fn: i32 = newNode(ps, NK_DeclFunction, tokLine(ps, t0), tokCol(ps, t0))
+    if isUnsafe:
+        ps.nodes[fn as usize].flags |= 2
+    nt: usize = expectName(ps, "expected function name")
+    ps.nodes[fn as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_LParen, "expected '(' after function name")
+    parseParams(ps, fn, "expected ',' between parameters")
+    rt: i32 = -1
+    if check(ps, TK_Colon):
+        rt = newVoidType(ps)
+    else:
+        rt = parseType(ps)
+    ps.nodes[fn as usize].a = rt
+    expect(ps, TK_Colon, "expected ':' before function body")
+    body: i32 = parseBlock(ps)
+    ps.nodes[fn as usize].f = body
+    return fn
+
+parseStaticModifiers(ps: &mut Parser, st: i32):
+    threadLocal: bool = match(ps, TK_ThreadLocal)
+    isMut: bool = match(ps, TK_Mut)
+    if !threadLocal:
+        threadLocal = match(ps, TK_ThreadLocal)
+    if threadLocal:
+        ps.nodes[st as usize].flags |= 2
+    if isMut:
+        ps.nodes[st as usize].flags |= 1
+
+parseExternStatic(ps: &mut Parser) i32:
+    et: usize = advance(ps)
+    st: i32 = newNode(ps, NK_DeclStatic, tokLine(ps, et), tokCol(ps, et))
+    ps.nodes[st as usize].flags = 4
+    expect(ps, TK_Static, "expected 'static' after extern")
+    parseStaticModifiers(ps, st)
+    nt: usize = expectName(ps, "expected extern static name")
+    ps.nodes[st as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_Colon, "expected ':' after extern static name")
+    ty: i32 = parseType(ps)
+    ps.nodes[st as usize].a = ty
+    return st
+
+parseStaticAttribute(ps: &mut Parser, st: i32) bool:
+    if match(ps, TK_Align):
+        expect(ps, TK_LParen, "expected '(' after align")
+        at: usize = expect(ps, TK_IntLiteral, "expected alignment in bytes")
+        value: u64 = parseUnsignedLiteral(ps, at)
+        if value == 0 || (value & (value - 1)) != 0:
+            failTok(ps, 4, at, "alignment must be a positive power of two")
+        ps.nodes[st as usize].num = (value & 0xFFFFFFFF) as i64
+        expect(ps, TK_RParen, "expected ')' after alignment")
+        return true
+    if match(ps, TK_Section):
+        sec: usize = expect(ps, TK_StringLiteral, "expected section name string")
+        ps.nodes[st as usize].s1 = strFromTok(ps, sec)
+        return true
+    return false
+
+parseStaticDecl(ps: &mut Parser) i32:
+    stTok: usize = advance(ps)
+    st: i32 = newNode(ps, NK_DeclStatic, tokLine(ps, stTok), tokCol(ps, stTok))
+    parseStaticModifiers(ps, st)
+    more: bool = true
+    while more && !ps.failed:
+        more = parseStaticAttribute(ps, st)
+    nt: usize = expectName(ps, "expected static name")
+    ps.nodes[st as usize].s0 = strFromTok(ps, nt)
+    more = true
+    while more && !ps.failed:
+        more = parseStaticAttribute(ps, st)
+    expect(ps, TK_Colon, "expected ':' after static name")
+    ty: i32 = parseType(ps)
+    ps.nodes[st as usize].a = ty
+    # Lanner 4.1: a static may omit the initializer entirely. The declaration
+    # checker (decls.lan) accepts that form only for `static mut` integer
+    # scalars and fixed-size integer arrays; native codegen zero-fills the
+    # storage in .bss. `c` stays -1 (absent) exactly as for extern statics.
+    if match(ps, TK_Equals):
+        v: i32 = parseExpr(ps)
+        ps.nodes[st as usize].c = v
+    return st
+
+parseStructDecl(ps: &mut Parser, packed: bool) i32:
+    t0: usize = tokAt(ps, 0)
+    st: i32 = newNode(ps, NK_DeclStruct, tokLine(ps, t0), tokCol(ps, t0))
+    if packed:
+        ps.nodes[st as usize].flags = 1
+    nt: usize = expectName(ps, "expected struct name")
+    ps.nodes[st as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_LBracket, "expected '[' after struct name")
+    if match(ps, TK_RBracket):
+        return st
+    head: i32 = -1
+    tail: i32 = -1
+    while !ps.failed:
+        fnTok: usize = expectName(ps, "expected field name")
+        f: i32 = newNode(ps, NK_Field, 0, 0)
+        ps.nodes[f as usize].s0 = strFromTok(ps, fnTok)
+        expect(ps, TK_Colon, "expected ':' after field name")
+        ty: i32 = parseType(ps)
+        ps.nodes[f as usize].a = ty
+        head = link(ps, head, tail, f)
+        tail = f
+        if match(ps, TK_RBracket):
+            break
+        expect(ps, TK_Comma, "expected ',' between fields")
+    ps.nodes[st as usize].b = head
+    return st
+
+parseEnumDecl(ps: &mut Parser) i32:
+    et: usize = advance(ps)
+    en: i32 = newNode(ps, NK_DeclEnum, tokLine(ps, et), tokCol(ps, et))
+    nt: usize = expectName(ps, "expected enum name")
+    ps.nodes[en as usize].s0 = strFromTok(ps, nt)
+    expect(ps, TK_Colon, "expected ':' after enum name")
+    expect(ps, TK_Newline, "expected newline before enum body")
+    expect(ps, TK_NewlineIndent, "expected an indented enum body")
+    nextValue: i64 = 0
+    head: i32 = -1
+    tail: i32 = -1
+    skipNewlines(ps)
+    while !check(ps, TK_NewlineDedent) && !isAtEnd(ps) && !ps.failed:
+        vt: usize = expectName(ps, "expected enum variant name")
+        v: i32 = newNode(ps, NK_Variant, 0, 0)
+        ps.nodes[v as usize].s0 = strFromTok(ps, vt)
+        ps.nodes[v as usize].num = nextValue
+        if match(ps, TK_Equals):
+            valueTok: usize = expect(ps, TK_IntLiteral, "enum values must be integer literals")
+            raw: u64 = parseUnsignedLiteral(ps, valueTok)
+            if raw > 0x7FFFFFFFFFFFFFFF:
+                failTok(ps, 4, valueTok, "enum value exceeds signed 64-bit range")
+            ps.nodes[v as usize].num = raw as i64
+        head = link(ps, head, tail, v)
+        tail = v
+        nextValue = ps.nodes[v as usize].num + 1
+        skipNewlines(ps)
+    expect(ps, TK_NewlineDedent, "expected dedent to close enum body")
+    ps.nodes[en as usize].b = head
+    return en
+
+parseTopLevelDecl(ps: &mut Parser) i32:
+    if check(ps, TK_Comptime):
+        d: i32 = newNode(ps, NK_DeclComptime, 0, 0)
+        s: i32 = parseComptimeDecl(ps)
+        ps.nodes[d as usize].a = s
+        return d
+    if check(ps, TK_Extern):
+        if kindAt(ps, 1) == TK_Static:
+            return parseExternStatic(ps)
+        return parseExternFunction(ps)
+    if check(ps, TK_Packed) && kindAt(ps, 1) == TK_Identifier:
+        advance(ps)
+        return parseStructDecl(ps, true)
+    if check(ps, TK_Static):
+        return parseStaticDecl(ps)
+    if check(ps, TK_Enum):
+        return parseEnumDecl(ps)
+    if checkName(ps, 0) && kindAt(ps, 1) == TK_LBracket:
+        return parseStructDecl(ps, false)
+    return parseFunctionDecl(ps)
+
+parseProgram(ps: &mut Parser):
+    root: i32 = newNode(ps, NK_Program, 0, 0)
+    ps.root = root
+    skipNewlines(ps)
+    head: i32 = -1
+    tail: i32 = -1
+    while !isAtEnd(ps) && !ps.failed:
+        if check(ps, TK_NewlineDedent) || check(ps, TK_NewlineIndent):
+            failHereLine(ps, "stray indentation token at top level")
+            return
+        d: i32 = parseTopLevelDecl(ps)
+        head = link(ps, head, tail, d)
+        tail = d
+        skipNewlines(ps)
+    ps.nodes[root as usize].b = head
+    # Freeze the source AST boundary before semantic passes append synthetic type nodes.
+    ps.sourceNodeCount = ps.nodes.len()
+
+# A fixed-array size that is `-` applied directly to an integer literal is never positive.
+isNegatedIntLiteral(ps: &mut Parser, expr: i32) bool:
+    if expr < 0 || ps.nodes[expr as usize].kind != NK_UnaryOp:
+        return false
+    child: i32 = ps.nodes[expr as usize].h
+    return child >= 0 && ps.nodes[child as usize].kind == NK_IntLit

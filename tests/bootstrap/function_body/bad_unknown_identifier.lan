@@ -1,0 +1,3 @@
+main() i32:
+    local: i32 = missing + 1
+    return local

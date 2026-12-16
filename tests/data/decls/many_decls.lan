@@ -1,0 +1,10 @@
+comptime A = 3
+enum Mode:
+    Fast = 1
+    Slow = 2
+Cfg[mode: Mode, n: [A]u8, packed_flag: bool]
+use(c: &Cfg, m: Mode) Mode:
+    return m
+static mut CFG: Cfg = Cfg[mode: 1 as Mode, n: [1, 2, 3], packed_flag: true]
+main() i32:
+    return 0

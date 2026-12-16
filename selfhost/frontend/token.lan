@@ -1,0 +1,298 @@
+# Lanner 4.0.0 self-hosted frontend: token model.
+# Generated from src/lexer/token.hpp. The order must match `enum class TokenType` exactly;
+# tools/verify_selfhost_frontend.sh checks it by diffing against the C++ lexer.
+
+comptime TK_Identifier = 0
+comptime TK_IntLiteral = 1
+comptime TK_FloatLiteral = 2
+comptime TK_StringLiteral = 3
+comptime TK_Comptime = 4
+comptime TK_In = 5
+comptime TK_Return = 6
+comptime TK_Is = 7
+comptime TK_None = 8
+comptime TK_Null = 9
+comptime TK_Ok = 10
+comptime TK_Err = 11
+comptime TK_Some = 12
+comptime TK_Take = 13
+comptime TK_For = 14
+comptime TK_Continue = 15
+comptime TK_If = 16
+comptime TK_Else = 17
+comptime TK_While = 18
+comptime TK_Break = 19
+comptime TK_Const = 20
+comptime TK_As = 21
+comptime TK_True = 22
+comptime TK_False = 23
+comptime TK_Enum = 24
+comptime TK_Mut = 25
+comptime TK_Static = 26
+comptime TK_Extern = 27
+comptime TK_Unsafe = 28
+comptime TK_Packed = 29
+comptime TK_Align = 30
+comptime TK_Section = 31
+comptime TK_Fn = 32
+comptime TK_ThreadLocal = 33
+comptime TK_LParen = 34
+comptime TK_RParen = 35
+comptime TK_LBracket = 36
+comptime TK_RBracket = 37
+comptime TK_LBrace = 38
+comptime TK_RBrace = 39
+comptime TK_Colon = 40
+comptime TK_Comma = 41
+comptime TK_Dot = 42
+comptime TK_DotDot = 43
+comptime TK_DotDotEq = 44
+comptime TK_Arrow = 45
+comptime TK_CompoundAssign = 46
+comptime TK_Equals = 47
+comptime TK_Question = 48
+comptime TK_Plus = 49
+comptime TK_Minus = 50
+comptime TK_Star = 51
+comptime TK_Slash = 52
+comptime TK_Percent = 53
+comptime TK_Pipe = 54
+comptime TK_Caret = 55
+comptime TK_Tilde = 56
+comptime TK_ShiftLeft = 57
+comptime TK_ShiftRight = 58
+comptime TK_AndAnd = 59
+comptime TK_OrOr = 60
+comptime TK_EqEq = 61
+comptime TK_NotEq = 62
+comptime TK_Less = 63
+comptime TK_Greater = 64
+comptime TK_LessEq = 65
+comptime TK_GreaterEq = 66
+comptime TK_Ampersand = 67
+comptime TK_Bang = 68
+comptime TK_Newline = 69
+comptime TK_NewlineIndent = 70
+comptime TK_NewlineDedent = 71
+comptime TK_EOFToken = 72
+
+tokenName(k: u8) string:
+    if k == 0:
+        return "Identifier"
+    if k == 1:
+        return "IntLiteral"
+    if k == 2:
+        return "FloatLiteral"
+    if k == 3:
+        return "StringLiteral"
+    if k == 4:
+        return "Comptime"
+    if k == 5:
+        return "In"
+    if k == 6:
+        return "Return"
+    if k == 7:
+        return "Is"
+    if k == 8:
+        return "None"
+    if k == 9:
+        return "Null"
+    if k == 10:
+        return "Ok"
+    if k == 11:
+        return "Err"
+    if k == 12:
+        return "Some"
+    if k == 13:
+        return "Take"
+    if k == 14:
+        return "For"
+    if k == 15:
+        return "Continue"
+    if k == 16:
+        return "If"
+    if k == 17:
+        return "Else"
+    if k == 18:
+        return "While"
+    if k == 19:
+        return "Break"
+    if k == 20:
+        return "Const"
+    if k == 21:
+        return "As"
+    if k == 22:
+        return "True"
+    if k == 23:
+        return "False"
+    if k == 24:
+        return "Enum"
+    if k == 25:
+        return "Mut"
+    if k == 26:
+        return "Static"
+    if k == 27:
+        return "Extern"
+    if k == 28:
+        return "Unsafe"
+    if k == 29:
+        return "Packed"
+    if k == 30:
+        return "Align"
+    if k == 31:
+        return "Section"
+    if k == 32:
+        return "Fn"
+    if k == 33:
+        return "ThreadLocal"
+    if k == 34:
+        return "LParen"
+    if k == 35:
+        return "RParen"
+    if k == 36:
+        return "LBracket"
+    if k == 37:
+        return "RBracket"
+    if k == 38:
+        return "LBrace"
+    if k == 39:
+        return "RBrace"
+    if k == 40:
+        return "Colon"
+    if k == 41:
+        return "Comma"
+    if k == 42:
+        return "Dot"
+    if k == 43:
+        return "DotDot"
+    if k == 44:
+        return "DotDotEq"
+    if k == 45:
+        return "Arrow"
+    if k == 46:
+        return "CompoundAssign"
+    if k == 47:
+        return "Equals"
+    if k == 48:
+        return "Question"
+    if k == 49:
+        return "Plus"
+    if k == 50:
+        return "Minus"
+    if k == 51:
+        return "Star"
+    if k == 52:
+        return "Slash"
+    if k == 53:
+        return "Percent"
+    if k == 54:
+        return "Pipe"
+    if k == 55:
+        return "Caret"
+    if k == 56:
+        return "Tilde"
+    if k == 57:
+        return "ShiftLeft"
+    if k == 58:
+        return "ShiftRight"
+    if k == 59:
+        return "AndAnd"
+    if k == 60:
+        return "OrOr"
+    if k == 61:
+        return "EqEq"
+    if k == 62:
+        return "NotEq"
+    if k == 63:
+        return "Less"
+    if k == 64:
+        return "Greater"
+    if k == 65:
+        return "LessEq"
+    if k == 66:
+        return "GreaterEq"
+    if k == 67:
+        return "Ampersand"
+    if k == 68:
+        return "Bang"
+    if k == 69:
+        return "Newline"
+    if k == 70:
+        return "NewlineIndent"
+    if k == 71:
+        return "NewlineDedent"
+    if k == 72:
+        return "EOFToken"
+    return "?"
+
+# Returns the keyword token kind for the identifier text pool[start..start+len), or -1.
+keywordKind(pool: &[]u8, start: usize, len: usize) i32:
+    if matchText(pool, start, len, "comptime"):
+        return TK_Comptime
+    if matchText(pool, start, len, "in"):
+        return TK_In
+    if matchText(pool, start, len, "return"):
+        return TK_Return
+    if matchText(pool, start, len, "is"):
+        return TK_Is
+    if matchText(pool, start, len, "none"):
+        return TK_None
+    if matchText(pool, start, len, "null"):
+        return TK_Null
+    if matchText(pool, start, len, "Ok"):
+        return TK_Ok
+    if matchText(pool, start, len, "Err"):
+        return TK_Err
+    if matchText(pool, start, len, "Some"):
+        return TK_Some
+    if matchText(pool, start, len, "take"):
+        return TK_Take
+    if matchText(pool, start, len, "for"):
+        return TK_For
+    if matchText(pool, start, len, "continue"):
+        return TK_Continue
+    if matchText(pool, start, len, "if"):
+        return TK_If
+    if matchText(pool, start, len, "else"):
+        return TK_Else
+    if matchText(pool, start, len, "while"):
+        return TK_While
+    if matchText(pool, start, len, "break"):
+        return TK_Break
+    if matchText(pool, start, len, "const"):
+        return TK_Const
+    if matchText(pool, start, len, "as"):
+        return TK_As
+    if matchText(pool, start, len, "true"):
+        return TK_True
+    if matchText(pool, start, len, "false"):
+        return TK_False
+    if matchText(pool, start, len, "enum"):
+        return TK_Enum
+    if matchText(pool, start, len, "mut"):
+        return TK_Mut
+    if matchText(pool, start, len, "static"):
+        return TK_Static
+    if matchText(pool, start, len, "extern"):
+        return TK_Extern
+    if matchText(pool, start, len, "unsafe"):
+        return TK_Unsafe
+    if matchText(pool, start, len, "packed"):
+        return TK_Packed
+    if matchText(pool, start, len, "align"):
+        return TK_Align
+    if matchText(pool, start, len, "section"):
+        return TK_Section
+    if matchText(pool, start, len, "fn"):
+        return TK_Fn
+    if matchText(pool, start, len, "threadLocal"):
+        return TK_ThreadLocal
+    return -1
+
+matchText(pool: &[]u8, start: usize, len: usize, text: string) bool:
+    if stringLen(text) != len:
+        return false
+    for i in 0..len:
+        if pool[start + i] != text[i]:
+            return false
+    return true

@@ -1,0 +1,8 @@
+Leaf[items: []i32, arena: Arena]
+Inner[leaf: Leaf, right: Arena]
+Outer[inner: Inner, tail: Arena]
+
+main() i32:
+    value = Outer[inner: Inner[leaf: Leaf[items: [1, 2], arena: Arena.create(64)], right: Arena.create(128)], tail: Arena.create(256)]
+    value.inner.leaf = Leaf[items: [3, 4, 5], arena: Arena.create(32)]
+    return 74

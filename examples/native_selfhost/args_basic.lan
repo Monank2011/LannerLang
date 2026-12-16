@@ -1,0 +1,10 @@
+main() i32:
+    if Args.count() != 3:
+        return 1
+    if Args.at(1) != "alpha":
+        return 2
+    if Args.at(2) != "beta":
+        return 3
+    if Args.at(99) != "":
+        return 4
+    return 0

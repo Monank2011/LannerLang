@@ -1,0 +1,7 @@
+Inner[view: View[i32]]
+Outer[inner: Inner, tag: i32]
+
+main() i32:
+    values: []i32 = [10, 20]
+    outer: Outer = Outer[inner: Inner[view: values[:]], tag: 5]
+    return outer.inner.view[0] - 10

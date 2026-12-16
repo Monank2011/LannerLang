@@ -17,6 +17,8 @@ struct Symbol {
     bool isComptime = false;
     bool isParameter = false;
     bool isStatic = false;
+    // True when the binding took its integer type only from an untyped literal default (`total = 0` is i32).
+    bool literalDefault = false;
     std::optional<ComptimeValue> comptimeValue;
     int declaredLine = 0;
 };

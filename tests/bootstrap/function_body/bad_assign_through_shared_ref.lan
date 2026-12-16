@@ -1,0 +1,5 @@
+set(v: &i64) void:
+    v = 5
+
+main() i32:
+    return 0

@@ -1,0 +1,10 @@
+# A static struct with an i64, an f64, and a bool field, initialized in a different order than it is
+# declared. The result is 40 + 2 = 42 only if each field lands in its own slot.
+Mix[n: i64, r: f64, on: bool]
+
+static mx: Mix = Mix[on: true, r: 2.0, n: 40]
+
+main() i32:
+    if mx.on:
+        return (mx.n + (mx.r as i64)) as i32
+    return 1

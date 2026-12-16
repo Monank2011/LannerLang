@@ -1,0 +1,8 @@
+# `continue` in a range loop must target the loop's increment block.
+main() i32:
+    sum: i32 = 0
+    for i in 0..5:
+        if i == 2:
+            continue
+        sum = sum + i
+    return sum

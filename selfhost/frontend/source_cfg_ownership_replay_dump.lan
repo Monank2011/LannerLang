@@ -1,0 +1,298 @@
+# Pass 93: native checker for edge-sensitive replay of source ownership-event candidates.
+# Candidate states are deliberately not promoted to proven ownership/disposition facts.
+import "parser.lan"
+import "lexer.lan" as lex
+import "source_cfg_visitor.lan"
+
+sourceCFGReplayTestAddEvent(ps: &Parser, analysis: &mut SourceCFGOwnershipAnalysis, cfgNodeId: i32, sourceNodeId: i32, bindingDeclNodeId: i32, targetNameId: i32, exprNodeId: i32, typeNodeId: i32, eventKind: i32, typeClass: i32):
+    bindingResolved: bool = bindingDeclNodeId >= 0 && (bindingDeclNodeId as usize) < ps.nodes.len()
+    typeResolved: bool = typeNodeId >= 0 && (typeNodeId as usize) < ps.nodes.len() && ps.nodes[typeNodeId as usize].kind == NK_Type
+    analysis.events.push(SourceCFGOwnershipEvent[eventId: analysis.events.len() as i32, cfgNodeId: cfgNodeId, sourceNodeId: sourceNodeId, bindingDeclNodeId: bindingDeclNodeId, targetNameId: targetNameId, expressionNodeId: exprNodeId, typeNodeId: typeNodeId, eventKind: eventKind, typeClass: typeClass, bindingResolved: bindingResolved, typeResolved: typeResolved, line: ps.nodes[sourceNodeId as usize].line, column: ps.nodes[sourceNodeId as usize].col, semanticDispositionProven: false])
+    if exprNodeId >= 0:
+        analysis.typedExpressionCount = analysis.typedExpressionCount + 1
+    if eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+        analysis.transferCandidateCount = analysis.transferCandidateCount + 1
+        if !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+        analysis.borrowCandidateCount = analysis.borrowCandidateCount + 1
+        if !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET:
+        if targetNameId >= 0 && !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+        analysis.unknownEffectCount = analysis.unknownEffectCount + 1
+
+sourceCFGReplayFinalizeTestAnalysis(analysis: &mut SourceCFGOwnershipAnalysis, sourceNodeCount: i32):
+    analysis.sourceNodeCount = sourceNodeCount
+    analysis.eventMapComplete = true
+    analysis.validated = true
+    analysis.typedOwnershipCoverageComplete = analysis.unknownEffectCount == 0 && analysis.unresolvedBindingCount == 0 && analysis.unresolvedTypeCount == 0
+
+sourceCFGReplayBuildBranchGraph(sourceNodeIds: &[]i32, ps: &Parser) SourceCFG:
+    cfg: SourceCFG = sourceCFGEmpty()
+    if sourceNodeIds.len() < 5:
+        return cfg
+    for i in 0..5:
+        if sourceCFGAddNode(&mut cfg, sourceNodeIds[i], ps.nodes[sourceNodeIds[i] as usize].kind, true) < 0:
+            return sourceCFGEmpty()
+    cfg.entryNode = 0
+    sourceCFGSetNodeExitKind(&mut cfg, 4, SOURCE_CFG_EXIT_FALLTHROUGH)
+    if !sourceCFGAddEdge(&mut cfg, 0, 1, SOURCE_CFG_VISITOR_EDGE_NEXT, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGAddEdge(&mut cfg, 1, 2, SOURCE_CFG_VISITOR_EDGE_TRUE, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGAddEdge(&mut cfg, 1, 3, SOURCE_CFG_VISITOR_EDGE_FALSE, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGAddEdge(&mut cfg, 2, 4, SOURCE_CFG_VISITOR_EDGE_NEXT, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGAddEdge(&mut cfg, 3, 4, SOURCE_CFG_VISITOR_EDGE_NEXT, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGFinalize(&mut cfg) || !sourceCFGMarkCoverageComplete(&mut cfg, true):
+        return sourceCFGEmpty()
+    return sourceCFGVisitorCloneFinalized(&cfg)
+
+sourceCFGReplayBuildEdgeMoveGraph(sourceNodeIds: &[]i32, ps: &Parser) SourceCFG:
+    cfg: SourceCFG = sourceCFGEmpty()
+    if sourceNodeIds.len() < 2:
+        return cfg
+    sourceCFGAddNode(&mut cfg, sourceNodeIds[0], ps.nodes[sourceNodeIds[0] as usize].kind, true)
+    sourceCFGAddNode(&mut cfg, sourceNodeIds[1], ps.nodes[sourceNodeIds[1] as usize].kind, true)
+    cfg.entryNode = 0
+    sourceCFGSetNodeExitKind(&mut cfg, 1, SOURCE_CFG_EXIT_RETURN)
+    if !sourceCFGAddEdge(&mut cfg, 0, 1, SOURCE_CFG_VISITOR_EDGE_NEXT, SOURCE_CFG_TRANSFER_MOVE, true, false):
+        return sourceCFGEmpty()
+    if !sourceCFGFinalize(&mut cfg) || !sourceCFGMarkCoverageComplete(&mut cfg, true):
+        return sourceCFGEmpty()
+    return sourceCFGVisitorCloneFinalized(&cfg)
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    if stringLen(path) == 0:
+        writeRaw("FAIL: missing replay fixture")
+        writeByteRaw(10)
+        return 1
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeRaw("FAIL: replay fixture lex")
+        writeByteRaw(10)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed || ps.root < 0:
+        writeRaw("FAIL: replay fixture parse")
+        writeByteRaw(10)
+        return 1
+    sourceNodeIds: []i32 = []i32
+    firstDecl: i32 = ps.nodes[ps.root as usize].b
+    while firstDecl >= 0 && ps.nodes[firstDecl as usize].kind != NK_DeclFunction:
+        firstDecl = ps.nodes[firstDecl as usize].next
+    if firstDecl < 0 || ps.nodes[firstDecl as usize].f < 0:
+        writeRaw("FAIL: no body for replay graph source IDs")
+        writeByteRaw(10)
+        return 1
+    stmt: i32 = ps.nodes[firstDecl as usize].f
+    while stmt >= 0 && sourceNodeIds.len() < 5:
+        sourceNodeIds.push(stmt)
+        stmt = ps.nodes[stmt as usize].next
+    bindingDeclNodeId: i32 = -1
+    typeNodeId: i32 = -1
+    for i in 0..ps.nodes.len():
+        if bindingDeclNodeId < 0 && ps.nodes[i].kind == NK_Param:
+            bindingDeclNodeId = i as i32
+        if typeNodeId < 0 && ps.nodes[i].kind == NK_Type:
+            typeNodeId = i as i32
+    if sourceNodeIds.len() < 5 || bindingDeclNodeId < 0 || typeNodeId < 0:
+        writeRaw("FAIL: fixture lacks source nodes, parameter binding or type node")
+        writeByteRaw(10)
+        return 1
+
+    # Branch join: one predecessor carries a move candidate while the other remains LIVE.
+    branchCfg: SourceCFG = sourceCFGReplayBuildBranchGraph(&sourceNodeIds, &ps)
+    if !branchCfg.validated || !branchCfg.topologyComplete:
+        writeRaw("FAIL: branch replay CFG construction")
+        writeByteRaw(10)
+        return 1
+    branchAnalysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 0, sourceNodeIds[0], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 0, sourceNodeIds[0], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[0], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 1, sourceNodeIds[1], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 2, sourceNodeIds[2], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 2, sourceNodeIds[2], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[2], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 3, sourceNodeIds[3], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 4, sourceNodeIds[4], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut branchAnalysis, 4, sourceNodeIds[4], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[4], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_READ, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayFinalizeTestAnalysis(&mut branchAnalysis, 5)
+    if !sourceCFGOwnershipAnalysisWellFormed(&ps, &branchCfg, &branchAnalysis):
+        writeRaw("FAIL: synthetic candidate analysis is malformed")
+        writeByteRaw(10)
+        return 1
+    branchReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplay(&ps, &branchCfg, &branchAnalysis)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &branchCfg, &branchAnalysis, &branchReplay):
+        writeRaw("FAIL: branch candidate replay did not converge/well-form")
+        writeByteRaw(10)
+        return 1
+    if branchReplay.bindingCount != 1 || branchReplay.candidateMoveCount != 1 || branchReplay.candidateReadAfterMoveCount != 1 || branchReplay.joinedMaybeMovedCount == 0 || branchReplay.semanticDispositionProven:
+        writeRaw("FAIL: branch join did not preserve candidate-moved uncertainty")
+        writeByteRaw(10)
+        return 1
+    joinState: i32 = branchReplay.nodeInputStates[sourceCFGOwnershipReplayFlatIndex(4, 0, 1)]
+    if joinState != SOURCE_CFG_REPLAY_MAYBE_MOVED:
+        writeRaw("FAIL: branch join state should be MAYBE_MOVED")
+        writeByteRaw(10)
+        return 1
+
+    # Pass 94: seed a local from an explicit native snapshot by declaration identity. This
+    # deliberately uses a non-parameter declaration so the test catches implementations that
+    # silently seed only formal parameters or match locals by spelling.
+    snapshotLocalDeclNodeId: i32 = -1
+    for sourceIndex in 0..ps.nodes.len():
+        sourceKind: i32 = ps.nodes[sourceIndex].kind
+        if (sourceKind == NK_Assign || sourceKind == NK_ConstAssign) && ps.nodes[sourceIndex].c >= 0 && ps.nodes[sourceIndex].a < 0:
+            snapshotLocalDeclNodeId = sourceIndex as i32
+            break
+    if snapshotLocalDeclNodeId < 0:
+        writeRaw("FAIL: fixture has no local declaration for native snapshot seed")
+        writeByteRaw(10)
+        return 1
+    snapshotAnalysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    for cfgNodeIndex in 0..5:
+        sourceCFGReplayTestAddEvent(&ps, &mut snapshotAnalysis, cfgNodeIndex as i32, sourceNodeIds[cfgNodeIndex], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+        if cfgNodeIndex == 1:
+            sourceCFGReplayTestAddEvent(&ps, &mut snapshotAnalysis, 1, sourceNodeIds[1], snapshotLocalDeclNodeId, ps.nodes[snapshotLocalDeclNodeId as usize].s0, sourceNodeIds[1], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_READ, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayFinalizeTestAnalysis(&mut snapshotAnalysis, 5)
+    snapshotSeedIds: []i32 = []i32
+    snapshotSeedStates: []i32 = []i32
+    snapshotSeedIds.push(snapshotLocalDeclNodeId)
+    snapshotSeedStates.push(1) # Native BodyEnv MOVED maps only to a replay MOVE_CANDIDATE.
+    seededReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshot(&ps, &branchCfg, &snapshotAnalysis, &snapshotSeedIds, &snapshotSeedStates)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &branchCfg, &snapshotAnalysis, &seededReplay):
+        writeRaw("FAIL: native entry snapshot replay malformed")
+        writeByteRaw(10)
+        return 1
+    if seededReplay.entrySnapshotMatchedCount != 1 || seededReplay.entrySnapshotUnmatchedCount != 0 || seededReplay.nodeInputStates[sourceCFGOwnershipReplayFlatIndex(0, 0, 1)] != SOURCE_CFG_REPLAY_MOVE_CANDIDATE || seededReplay.candidateReadAfterMoveCount != 1:
+        writeRaw("FAIL: native entry snapshot not replayed by declaration identity")
+        writeByteRaw(10)
+        return 1
+    duplicateSeedIds: []i32 = []i32
+    duplicateSeedStates: []i32 = []i32
+    duplicateSeedIds.push(snapshotLocalDeclNodeId)
+    duplicateSeedIds.push(snapshotLocalDeclNodeId)
+    duplicateSeedStates.push(0)
+    duplicateSeedStates.push(1)
+    duplicateSeedReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshot(&ps, &branchCfg, &snapshotAnalysis, &duplicateSeedIds, &duplicateSeedStates)
+    if duplicateSeedReplay.validated:
+        writeRaw("FAIL: duplicate native snapshot identities must fail closed")
+        writeByteRaw(10)
+        return 1
+
+    # Pass 95: borrow candidates use a separate lattice from move state. A borrow on only one
+    # branch joins to MAYBE_CANDIDATE, and a possible move while such a candidate may be active
+    # is counted as ambiguity, never upgraded to a proven borrow conflict or proven move.
+    borrowAnalysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    for cfgNodeIndex in 0..5:
+        sourceCFGReplayTestAddEvent(&ps, &mut borrowAnalysis, cfgNodeIndex as i32, sourceNodeIds[cfgNodeIndex], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+        if cfgNodeIndex == 2:
+            sourceCFGReplayTestAddEvent(&ps, &mut borrowAnalysis, 2, sourceNodeIds[2], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[2], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE, SOURCE_CFG_OWNERSHIP_TYPE_BORROWED)
+            sourceCFGReplayTestAddEvent(&ps, &mut borrowAnalysis, 2, sourceNodeIds[2], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[2], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayFinalizeTestAnalysis(&mut borrowAnalysis, 5)
+    emptySeedIds: []i32 = []i32
+    emptySeedStates: []i32 = []i32
+    emptyBorrowSeeds: []i32 = []i32
+    borrowReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(&ps, &branchCfg, &borrowAnalysis, &emptySeedIds, &emptySeedStates, &emptyBorrowSeeds, true)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &branchCfg, &borrowAnalysis, &borrowReplay):
+        writeRaw("FAIL: independent borrow-candidate replay malformed")
+        writeByteRaw(10)
+        return 1
+    borrowJoinState: i32 = borrowReplay.nodeBorrowInputStates[sourceCFGOwnershipReplayFlatIndex(4, 0, 1)]
+    if borrowJoinState != SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE || borrowReplay.joinedMaybeBorrowedCount == 0 || borrowReplay.candidateMoveWhileBorrowMayBeActiveCount != 1 || borrowReplay.borrowCandidateSemanticDispositionProven || borrowReplay.semanticDispositionProven:
+        writeRaw("FAIL: borrow branch join or move ambiguity was incorrectly promoted")
+        writeByteRaw(10)
+        return 1
+
+    # A native active-borrow snapshot starts as a candidate at entry, keyed by declaration ID.
+    # The bridge does not identify which lexical borrower ends it, so it cannot prove inactivity.
+    snapshotBorrowSeeds: []i32 = []i32
+    snapshotBorrowSeeds.push(snapshotLocalDeclNodeId)
+    seededBorrowReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(&ps, &branchCfg, &snapshotAnalysis, &snapshotSeedIds, &snapshotSeedStates, &snapshotBorrowSeeds, true)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &branchCfg, &snapshotAnalysis, &seededBorrowReplay) || seededBorrowReplay.entryBorrowSeedCount != 1 || seededBorrowReplay.entryBorrowMatchedCount != 1 || seededBorrowReplay.nodeBorrowInputStates[sourceCFGOwnershipReplayFlatIndex(0, 0, seededBorrowReplay.bindingCount)] != SOURCE_CFG_BORROW_REPLAY_CANDIDATE:
+        writeRaw("FAIL: native active-borrow snapshot was not seeded by declaration identity")
+        writeByteRaw(10)
+        return 1
+    incompleteBorrowReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(&ps, &branchCfg, &snapshotAnalysis, &snapshotSeedIds, &snapshotSeedStates, &snapshotBorrowSeeds, false)
+    if incompleteBorrowReplay.validated:
+        writeRaw("FAIL: incomplete native borrow snapshot must fail closed")
+        writeByteRaw(10)
+        return 1
+
+    # Unknown effects invalidate borrow evidence on the path and stay unknown at the join.
+    unknownBorrowAnalysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    for cfgNodeIndex in 0..5:
+        sourceCFGReplayTestAddEvent(&ps, &mut unknownBorrowAnalysis, cfgNodeIndex as i32, sourceNodeIds[cfgNodeIndex], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+        if cfgNodeIndex == 0:
+            sourceCFGReplayTestAddEvent(&ps, &mut unknownBorrowAnalysis, 0, sourceNodeIds[0], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[0], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_READ, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+        if cfgNodeIndex == 2:
+            sourceCFGReplayTestAddEvent(&ps, &mut unknownBorrowAnalysis, 2, sourceNodeIds[2], -1, -1, sourceNodeIds[2], -1, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayFinalizeTestAnalysis(&mut unknownBorrowAnalysis, 5)
+    unknownBorrowReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(&ps, &branchCfg, &unknownBorrowAnalysis, &emptySeedIds, &emptySeedStates, &emptyBorrowSeeds, true)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &branchCfg, &unknownBorrowAnalysis, &unknownBorrowReplay) || unknownBorrowReplay.nodeBorrowInputStates[sourceCFGOwnershipReplayFlatIndex(4, 0, 1)] != SOURCE_CFG_BORROW_REPLAY_UNKNOWN || unknownBorrowReplay.unknownBorrowStateCount == 0:
+        writeRaw("FAIL: unknown call effects must poison borrow candidate state")
+        writeByteRaw(10)
+        return 1
+
+    # Generic edge MOVE without a binding identity must poison state rather than guessing.
+    edgeCfg: SourceCFG = sourceCFGReplayBuildEdgeMoveGraph(&sourceNodeIds, &ps)
+    edgeAnalysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    sourceCFGReplayTestAddEvent(&ps, &mut edgeAnalysis, 0, sourceNodeIds[0], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayTestAddEvent(&ps, &mut edgeAnalysis, 0, sourceNodeIds[0], bindingDeclNodeId, ps.nodes[bindingDeclNodeId as usize].s0, sourceNodeIds[0], typeNodeId, SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET, SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE)
+    sourceCFGReplayTestAddEvent(&ps, &mut edgeAnalysis, 1, sourceNodeIds[1], -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN)
+    sourceCFGReplayFinalizeTestAnalysis(&mut edgeAnalysis, 2)
+    if !sourceCFGOwnershipAnalysisWellFormed(&ps, &edgeCfg, &edgeAnalysis):
+        writeRaw("FAIL: generic edge-move analysis malformed")
+        writeByteRaw(10)
+        return 1
+    edgeReplay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplay(&ps, &edgeCfg, &edgeAnalysis)
+    if !sourceCFGOwnershipReplayWellFormed(&ps, &edgeCfg, &edgeAnalysis, &edgeReplay) || (edgeReplay.edgeOutputStates.len() as i32) != 1 || edgeReplay.edgeOutputStates[0] != SOURCE_CFG_REPLAY_UNKNOWN:
+        writeRaw("FAIL: unidentified edge MOVE must fail closed")
+        writeByteRaw(10)
+        return 1
+
+    # Replay the actual fixture's collected events for every function too. This checks the
+    # collector/replay handoff and guarantees no candidate is promoted to semantic proof.
+    currentDecl: i32 = ps.nodes[ps.root as usize].b
+    actualFunctionCount: i32 = 0
+    while currentDecl >= 0:
+        if ps.nodes[currentDecl as usize].kind == NK_DeclFunction && ps.nodes[currentDecl as usize].f >= 0:
+            actualFunctionCount = actualFunctionCount + 1
+            result: SourceCFGBodyBuildResult = sourceCFGBuildBodyResult(&ps, ps.nodes[currentDecl as usize].f)
+            analysis: SourceCFGOwnershipAnalysis = sourceCFGVisitorCollectOwnershipAnalysis(&ps, &result.cfg)
+            if !sourceCFGOwnershipAnalysisWellFormed(&ps, &result.cfg, &analysis):
+                writeRaw("FAIL: actual source event collector malformed")
+                writeByteRaw(10)
+                return 1
+            replay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplay(&ps, &result.cfg, &analysis)
+            if !sourceCFGOwnershipReplayWellFormed(&ps, &result.cfg, &analysis, &replay):
+                writeRaw("FAIL: actual CFG ownership replay malformed")
+                writeByteRaw(10)
+                return 1
+            if replay.semanticDispositionProven:
+                writeRaw("FAIL: candidate event became proven disposition")
+                writeByteRaw(10)
+                return 1
+        currentDecl = ps.nodes[currentDecl as usize].next
+    if actualFunctionCount < 6:
+        writeRaw("FAIL: too few actual functions replayed")
+        writeByteRaw(10)
+        return 1
+    writeRaw("Pass 95 edge-sensitive move and borrow candidate replay: PASS")
+    writeByteRaw(10)
+    return 0

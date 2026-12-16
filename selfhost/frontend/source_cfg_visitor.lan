@@ -1,0 +1,1277 @@
+# Pass 90: build a syntax-neutral SourceCFG directly from the parsed source statement AST.
+# This is control-flow structure only; it does not claim owner/drop semantics for arbitrary
+# source bodies. Unsupported statement forms preserve a partial graph but keep coverage false.
+import "parser.lan"
+import "source_cfg.lan"
+
+comptime SOURCE_CFG_VISITOR_EDGE_NEXT = 0
+comptime SOURCE_CFG_VISITOR_EDGE_TRUE = 1
+comptime SOURCE_CFG_VISITOR_EDGE_FALSE = 2
+comptime SOURCE_CFG_VISITOR_EDGE_BACKEDGE = 3
+comptime SOURCE_CFG_VISITOR_EDGE_BREAK = 4
+comptime SOURCE_CFG_VISITOR_EDGE_CONTINUE = 5
+comptime SOURCE_CFG_VISITOR_EDGE_GUARD_BODY = 6
+comptime SOURCE_CFG_VISITOR_NODE_ENTRY = 1000
+comptime SOURCE_CFG_VISITOR_NODE_BRANCH_TRUE = 1001
+comptime SOURCE_CFG_VISITOR_NODE_BRANCH_FALSE = 1002
+comptime SOURCE_CFG_VISITOR_NODE_LOOP_BODY = 1003
+comptime SOURCE_CFG_VISITOR_NODE_LOOP_EXIT = 1004
+comptime SOURCE_CFG_VISITOR_NODE_FALLTHROUGH_EXIT = 1005
+comptime SOURCE_CFG_VISITOR_NODE_UNSAFE_BODY = 1006
+comptime SOURCE_CFG_VISITOR_EXIT_ANALYSIS_INCOMPLETE = -2
+comptime SOURCE_CFG_VISITOR_EXIT_CONDITIONAL_TERMINAL = -3
+comptime SOURCE_CFG_BODY_COVERAGE_COMPLETE = 0
+comptime SOURCE_CFG_BODY_COVERAGE_INCOMPLETE = 1
+comptime SOURCE_CFG_BODY_COVERAGE_INVALID_INPUT = 2
+comptime SOURCE_CFG_BODY_REASON_NONE = 0
+comptime SOURCE_CFG_BODY_REASON_INVALID_INPUT = 1
+comptime SOURCE_CFG_BODY_REASON_INVALID_JUMP = 2
+comptime SOURCE_CFG_BODY_REASON_UNSUPPORTED_STATEMENT = 3
+comptime SOURCE_CFG_BODY_REASON_EXPRESSION_DEPTH = 4
+comptime SOURCE_CFG_BODY_REASON_TOPOLOGY = 5
+comptime SOURCE_CFG_BODY_REASON_UNCLASSIFIED_EXIT = 6
+comptime SOURCE_CFG_BODY_REASON_CONDITIONAL_TERMINAL = 7
+
+SourceCFGVisitorState[cfg: SourceCFG, loopHeaders: []i32, loopExits: []i32, complete: bool, visitedStatementCount: i32, unsupportedStatementCount: i32, expressionAnalysisIncomplete: bool]
+SourceCFGBodyBuildResult[cfg: SourceCFG, coverageStatus: i32, reasonCode: i32, offendingSourceNodeId: i32, sourceLine: i32, sourceColumn: i32, visitedStatementCount: i32, unsupportedStatementCount: i32, coverageComplete: bool]
+
+sourceCFGVisitorEmptyState() SourceCFGVisitorState:
+    return SourceCFGVisitorState[cfg: sourceCFGEmpty(), loopHeaders: []i32, loopExits: []i32, complete: true, visitedStatementCount: 0, unsupportedStatementCount: 0, expressionAnalysisIncomplete: false]
+
+sourceCFGEmptyBodyBuildResult() SourceCFGBodyBuildResult:
+    return SourceCFGBodyBuildResult[cfg: sourceCFGEmpty(), coverageStatus: SOURCE_CFG_BODY_COVERAGE_INVALID_INPUT, reasonCode: SOURCE_CFG_BODY_REASON_INVALID_INPUT, offendingSourceNodeId: -1, sourceLine: 0, sourceColumn: 0, visitedStatementCount: 0, unsupportedStatementCount: 0, coverageComplete: false]
+
+sourceCFGVisitorSingleton(value: i32) []i32:
+    result: []i32 = []i32
+    result.push(value)
+    return result
+
+sourceCFGVisitorAppendAll(target: &mut []i32, source: &[]i32):
+    for i in 0..source.len():
+        target.push(source[i])
+
+sourceCFGVisitorIncomingReachable(state: &SourceCFGVisitorState, incoming: &[]i32) bool:
+    for i in 0..incoming.len():
+        nodeId: i32 = incoming[i]
+        if nodeId >= 0 && (nodeId as usize) < state.cfg.nodes.len() && state.cfg.nodes[nodeId as usize].reachable:
+            return true
+    return false
+
+sourceCFGVisitorAddNode(state: &mut SourceCFGVisitorState, sourceNodeId: i32, operationKind: i32, reachable: bool) i32:
+    return sourceCFGAddNode(&mut state.cfg, sourceNodeId, operationKind, reachable)
+
+sourceCFGVisitorConnect(state: &mut SourceCFGVisitorState, fromNode: i32, toNode: i32, edgeKind: i32, isBackedge: bool) bool:
+    if fromNode < 0 || toNode < 0 || (fromNode as usize) >= state.cfg.nodes.len() || (toNode as usize) >= state.cfg.nodes.len():
+        return false
+    reachable: bool = state.cfg.nodes[fromNode as usize].reachable && state.cfg.nodes[toNode as usize].reachable
+    return sourceCFGAddEdge(&mut state.cfg, fromNode, toNode, edgeKind, SOURCE_CFG_TRANSFER_KEEP, reachable, isBackedge)
+
+sourceCFGVisitorConnectAll(state: &mut SourceCFGVisitorState, incoming: &[]i32, toNode: i32, edgeKind: i32) bool:
+    for i in 0..incoming.len():
+        if !sourceCFGVisitorConnect(state, incoming[i], toNode, edgeKind, false):
+            return false
+    return true
+
+sourceCFGVisitorStringIs(ps: &Parser, stringId: i32, expected: string) bool:
+    if stringId < 0 || (stringId as usize) >= ps.strOff.len():
+        return false
+    expectedLength: usize = stringLen(expected)
+    if ps.strLen[stringId as usize] != expectedLength:
+        return false
+    offset: usize = ps.strOff[stringId as usize]
+    for i in 0..expectedLength:
+        if ps.strBytes[offset + i] != expected[i]:
+            return false
+    return true
+
+# Recognize direct compiler terminal builtins without confusing a user method/field for a
+# builtin with the same spelling.
+sourceCFGVisitorDirectExprExitKind(ps: &Parser, expr: i32) i32:
+    if expr < 0 || (expr as usize) >= ps.nodes.len() || ps.nodes[expr as usize].kind != NK_Call:
+        return SOURCE_CFG_EXIT_UNKNOWN
+    call: &Node = &ps.nodes[expr as usize]
+    if call.d < 0 || call.e >= 0 || (call.d as usize) >= ps.nodes.len() || ps.nodes[call.d as usize].kind != NK_Identifier:
+        return SOURCE_CFG_EXIT_UNKNOWN
+    calleeName: i32 = ps.nodes[call.d as usize].s0
+    if sourceCFGVisitorStringIs(ps, calleeName, "trap"):
+        return SOURCE_CFG_EXIT_TRAP
+    if sourceCFGVisitorStringIs(ps, calleeName, "unreachable"):
+        return SOURCE_CFG_EXIT_UNREACHABLE
+    return SOURCE_CFG_EXIT_UNKNOWN
+
+# Only walk evaluation-guaranteed expression children. Short-circuit RHSs are not guaranteed
+# to execute; excessive recursion returns an explicit incomplete sentinel instead of guessing.
+sourceCFGVisitorExprExitKindDepth(ps: &Parser, expr: i32, depth: i32) i32:
+    if expr < 0:
+        return SOURCE_CFG_EXIT_UNKNOWN
+    if (expr as usize) >= ps.nodes.len() || depth > 96:
+        return SOURCE_CFG_VISITOR_EXIT_ANALYSIS_INCOMPLETE
+    direct: i32 = sourceCFGVisitorDirectExprExitKind(ps, expr)
+    if direct != SOURCE_CFG_EXIT_UNKNOWN:
+        return direct
+    node: &Node = &ps.nodes[expr as usize]
+    child: i32 = SOURCE_CFG_EXIT_UNKNOWN
+    if node.kind == NK_Call:
+        child = sourceCFGVisitorExprExitKindDepth(ps, node.d, depth + 1)
+        if child != SOURCE_CFG_EXIT_UNKNOWN:
+            return child
+        arg: i32 = node.e
+        while arg >= 0:
+            child = sourceCFGVisitorExprExitKindDepth(ps, arg, depth + 1)
+            if child != SOURCE_CFG_EXIT_UNKNOWN:
+                return child
+            arg = ps.nodes[arg as usize].next
+        return SOURCE_CFG_EXIT_UNKNOWN
+    if node.kind == NK_BinaryOp:
+        child = sourceCFGVisitorExprExitKindDepth(ps, node.b, depth + 1)
+        if child != SOURCE_CFG_EXIT_UNKNOWN:
+            return child
+        shortCircuit: bool = sourceCFGVisitorStringIs(ps, node.s1, "&&") || sourceCFGVisitorStringIs(ps, node.s1, "||") || sourceCFGVisitorStringIs(ps, node.s1, "and") || sourceCFGVisitorStringIs(ps, node.s1, "or")
+        if shortCircuit:
+            # A terminal nested only in the short-circuit RHS needs its own expression edge.
+            # Until that micro-CFG is represented, this body is explicitly incomplete.
+            rightExit: i32 = sourceCFGVisitorExprExitKindDepth(ps, node.c, depth + 1)
+            if rightExit == SOURCE_CFG_EXIT_TRAP || rightExit == SOURCE_CFG_EXIT_UNREACHABLE:
+                return SOURCE_CFG_VISITOR_EXIT_CONDITIONAL_TERMINAL
+            if rightExit == SOURCE_CFG_VISITOR_EXIT_ANALYSIS_INCOMPLETE:
+                return rightExit
+            return SOURCE_CFG_EXIT_UNKNOWN
+        return sourceCFGVisitorExprExitKindDepth(ps, node.c, depth + 1)
+    if node.kind == NK_UnaryOp || node.kind == NK_Cast || node.kind == NK_OkLit || node.kind == NK_ErrLit:
+        return sourceCFGVisitorExprExitKindDepth(ps, node.h, depth + 1)
+    if node.kind == NK_FieldAccess:
+        return sourceCFGVisitorExprExitKindDepth(ps, node.f, depth + 1)
+    if node.kind == NK_Index || node.kind == NK_Slice:
+        child = sourceCFGVisitorExprExitKindDepth(ps, node.f, depth + 1)
+        if child != SOURCE_CFG_EXIT_UNKNOWN:
+            return child
+        arg = node.e
+        while arg >= 0:
+            child = sourceCFGVisitorExprExitKindDepth(ps, arg, depth + 1)
+            if child != SOURCE_CFG_EXIT_UNKNOWN:
+                return child
+            arg = ps.nodes[arg as usize].next
+        return SOURCE_CFG_EXIT_UNKNOWN
+    if node.kind == NK_ArrayLit:
+        arg = node.e
+        while arg >= 0:
+            child = sourceCFGVisitorExprExitKindDepth(ps, arg, depth + 1)
+            if child != SOURCE_CFG_EXIT_UNKNOWN:
+                return child
+            arg = ps.nodes[arg as usize].next
+        return SOURCE_CFG_EXIT_UNKNOWN
+    if node.kind == NK_StructLit:
+        arg = node.g
+        while arg >= 0:
+            child = sourceCFGVisitorExprExitKindDepth(ps, ps.nodes[arg as usize].a, depth + 1)
+            if child != SOURCE_CFG_EXIT_UNKNOWN:
+                return child
+            arg = ps.nodes[arg as usize].next
+        return SOURCE_CFG_EXIT_UNKNOWN
+    if node.kind == NK_ArenaAlloc:
+        child = sourceCFGVisitorExprExitKindDepth(ps, node.h, depth + 1)
+        if child != SOURCE_CFG_EXIT_UNKNOWN:
+            return child
+        return sourceCFGVisitorExprExitKindDepth(ps, node.i, depth + 1)
+    if node.kind == NK_IsMatch:
+        return sourceCFGVisitorExprExitKindDepth(ps, node.b, depth + 1)
+    return SOURCE_CFG_EXIT_UNKNOWN
+
+sourceCFGVisitorExprExitKind(ps: &Parser, expr: i32) i32:
+    return sourceCFGVisitorExprExitKindDepth(ps, expr, 0)
+
+sourceCFGVisitorStatementEvaluationExitKind(ps: &Parser, stmt: i32) i32:
+    if stmt < 0 || (stmt as usize) >= ps.nodes.len():
+        return SOURCE_CFG_VISITOR_EXIT_ANALYSIS_INCOMPLETE
+    kind: i32 = ps.nodes[stmt as usize].kind
+    exitKind: i32 = SOURCE_CFG_EXIT_UNKNOWN
+    if kind == NK_ExprStmt || kind == NK_Return:
+        exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].a)
+    elif kind == NK_If || kind == NK_While:
+        exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].a)
+    elif kind == NK_Guard:
+        exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].h)
+    elif kind == NK_For:
+        exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].d)
+        if exitKind == SOURCE_CFG_EXIT_UNKNOWN:
+            exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].e)
+    elif kind == NK_Assign || kind == NK_ConstAssign:
+        exitKind = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].c)
+    return exitKind
+
+sourceCFGVisitorVisitChain(ps: &Parser, state: &mut SourceCFGVisitorState, head: i32, initialIncoming: &[]i32) []i32:
+    incoming: []i32 = []i32
+    for i in 0..initialIncoming.len():
+        incoming.push(initialIncoming[i])
+    current: i32 = head
+    while current >= 0:
+        nextStatement: i32 = ps.nodes[current as usize].next
+        nextIncoming: []i32 = sourceCFGVisitorVisitOne(ps, state, current, &incoming)
+        incoming = nextIncoming
+        current = nextStatement
+    return incoming
+
+sourceCFGVisitorVisitOne(ps: &Parser, state: &mut SourceCFGVisitorState, stmt: i32, incoming: &[]i32) []i32:
+    if stmt < 0 || (stmt as usize) >= ps.nodes.len():
+        state.complete = false
+        return []i32
+    kind: i32 = ps.nodes[stmt as usize].kind
+    state.visitedStatementCount = state.visitedStatementCount + 1
+    reachable: bool = sourceCFGVisitorIncomingReachable(state, incoming)
+    nodeId: i32 = sourceCFGVisitorAddNode(state, stmt, kind, reachable)
+    if nodeId < 0 || !sourceCFGVisitorConnectAll(state, incoming, nodeId, SOURCE_CFG_VISITOR_EDGE_NEXT):
+        state.complete = false
+        return []i32
+
+    evaluatedExitKind: i32 = sourceCFGVisitorStatementEvaluationExitKind(ps, stmt)
+    if evaluatedExitKind == SOURCE_CFG_VISITOR_EXIT_ANALYSIS_INCOMPLETE || evaluatedExitKind == SOURCE_CFG_VISITOR_EXIT_CONDITIONAL_TERMINAL:
+        state.complete = false
+        state.expressionAnalysisIncomplete = true
+        state.unsupportedStatementCount = state.unsupportedStatementCount + 1
+        return []i32
+    if evaluatedExitKind != SOURCE_CFG_EXIT_UNKNOWN:
+        sourceCFGSetNodeExitKind(&mut state.cfg, nodeId, evaluatedExitKind)
+        return []i32
+
+    if kind == NK_Return:
+        sourceCFGSetNodeExitKind(&mut state.cfg, nodeId, SOURCE_CFG_EXIT_RETURN)
+        return []i32
+
+    if kind == NK_ExprStmt:
+        terminalKind: i32 = sourceCFGVisitorExprExitKind(ps, ps.nodes[stmt as usize].a)
+        if terminalKind != SOURCE_CFG_EXIT_UNKNOWN:
+            sourceCFGSetNodeExitKind(&mut state.cfg, nodeId, terminalKind)
+            return []i32
+        return sourceCFGVisitorSingleton(nodeId)
+
+    if kind == NK_Break:
+        if state.loopExits.len() == 0:
+            state.complete = false
+            state.unsupportedStatementCount = state.unsupportedStatementCount + 1
+            return []i32
+        targetExit: i32 = state.loopExits[state.loopExits.len() - 1]
+        if !sourceCFGVisitorConnect(state, nodeId, targetExit, SOURCE_CFG_VISITOR_EDGE_BREAK, false):
+            state.complete = false
+        return []i32
+
+    if kind == NK_Continue:
+        if state.loopHeaders.len() == 0:
+            state.complete = false
+            state.unsupportedStatementCount = state.unsupportedStatementCount + 1
+            return []i32
+        targetHeader: i32 = state.loopHeaders[state.loopHeaders.len() - 1]
+        if !sourceCFGVisitorConnect(state, nodeId, targetHeader, SOURCE_CFG_VISITOR_EDGE_CONTINUE, true):
+            state.complete = false
+        return []i32
+
+    if kind == NK_If || kind == NK_Guard:
+        trueGate: i32 = sourceCFGVisitorAddNode(state, -1, SOURCE_CFG_VISITOR_NODE_BRANCH_TRUE, reachable)
+        falseGate: i32 = sourceCFGVisitorAddNode(state, -1, SOURCE_CFG_VISITOR_NODE_BRANCH_FALSE, reachable)
+        if trueGate < 0 || falseGate < 0:
+            state.complete = false
+            return []i32
+        if !sourceCFGVisitorConnect(state, nodeId, trueGate, SOURCE_CFG_VISITOR_EDGE_TRUE, false) || !sourceCFGVisitorConnect(state, nodeId, falseGate, SOURCE_CFG_VISITOR_EDGE_FALSE, false):
+            state.complete = false
+            return []i32
+        thenHead: i32 = ps.nodes[stmt as usize].f
+        if kind == NK_Guard:
+            thenHead = ps.nodes[stmt as usize].i
+        thenIncoming: []i32 = sourceCFGVisitorSingleton(trueGate)
+        thenTails: []i32 = sourceCFGVisitorVisitChain(ps, state, thenHead, &thenIncoming)
+        elseTails: []i32 = []i32
+        elseHead: i32 = ps.nodes[stmt as usize].g
+        if kind == NK_Guard:
+            elseHead = -1
+        if elseHead < 0:
+            elseTails.push(falseGate)
+        elif kind == NK_If && (ps.nodes[stmt as usize].flags & 1) != 0:
+            nestedElseIncoming: []i32 = sourceCFGVisitorSingleton(falseGate)
+            nestedElse: []i32 = sourceCFGVisitorVisitOne(ps, state, elseHead, &nestedElseIncoming)
+            sourceCFGVisitorAppendAll(&mut elseTails, &nestedElse)
+        else:
+            elseIncoming: []i32 = sourceCFGVisitorSingleton(falseGate)
+            elseTails = sourceCFGVisitorVisitChain(ps, state, elseHead, &elseIncoming)
+        merged: []i32 = []i32
+        sourceCFGVisitorAppendAll(&mut merged, &thenTails)
+        sourceCFGVisitorAppendAll(&mut merged, &elseTails)
+        return merged
+
+    if kind == NK_While || kind == NK_For:
+        headerNode: i32 = nodeId
+        bodyGate: i32 = sourceCFGVisitorAddNode(state, -1, SOURCE_CFG_VISITOR_NODE_LOOP_BODY, reachable)
+        exitGate: i32 = sourceCFGVisitorAddNode(state, -1, SOURCE_CFG_VISITOR_NODE_LOOP_EXIT, reachable)
+        if bodyGate < 0 || exitGate < 0:
+            state.complete = false
+            return []i32
+        if !sourceCFGVisitorConnect(state, headerNode, bodyGate, SOURCE_CFG_VISITOR_EDGE_TRUE, false) || !sourceCFGVisitorConnect(state, headerNode, exitGate, SOURCE_CFG_VISITOR_EDGE_FALSE, false):
+            state.complete = false
+            return []i32
+        state.loopHeaders.push(headerNode)
+        state.loopExits.push(exitGate)
+        bodyIncoming: []i32 = sourceCFGVisitorSingleton(bodyGate)
+        bodyTails: []i32 = sourceCFGVisitorVisitChain(ps, state, ps.nodes[stmt as usize].f, &bodyIncoming)
+        state.loopHeaders.pop()
+        state.loopExits.pop()
+        for i in 0..bodyTails.len():
+            if !sourceCFGVisitorConnect(state, bodyTails[i], headerNode, SOURCE_CFG_VISITOR_EDGE_BACKEDGE, true):
+                state.complete = false
+        return sourceCFGVisitorSingleton(exitGate)
+
+    if kind == NK_UnsafeBlock:
+        unsafeGate: i32 = sourceCFGVisitorAddNode(state, -1, SOURCE_CFG_VISITOR_NODE_UNSAFE_BODY, reachable)
+        if unsafeGate < 0 || !sourceCFGVisitorConnect(state, nodeId, unsafeGate, SOURCE_CFG_VISITOR_EDGE_NEXT, false):
+            state.complete = false
+            return []i32
+        unsafeIncoming: []i32 = sourceCFGVisitorSingleton(unsafeGate)
+        bodyTails2: []i32 = sourceCFGVisitorVisitChain(ps, state, ps.nodes[stmt as usize].f, &unsafeIncoming)
+        return bodyTails2
+
+    if kind == NK_Assign || kind == NK_ConstAssign || kind == NK_ComptimeDecl:
+        return sourceCFGVisitorSingleton(nodeId)
+
+    # Unknown statement shapes remain visible but are not asserted to have complete CFG coverage.
+    state.complete = false
+    state.unsupportedStatementCount = state.unsupportedStatementCount + 1
+    return sourceCFGVisitorSingleton(nodeId)
+
+# Return a value-owned copy of the finished graph. The language intentionally prevents moving
+# a non-copy field directly out of an owning state record, so graph finalization exports through
+# the public builder API rather than weakening move semantics.
+sourceCFGVisitorCloneFinalized(source: &SourceCFG) SourceCFG:
+    if !source.validated:
+        return sourceCFGEmpty()
+    result: SourceCFG = sourceCFGEmpty()
+    result.entryNode = source.entryNode
+    for i in 0..source.nodes.len():
+        node: &SourceCFGNode = &source.nodes[i]
+        copiedId: i32 = sourceCFGAddNode(&mut result, node.sourceNodeId, node.operationKind, node.reachable)
+        if copiedId != node.nodeId:
+            return sourceCFGEmpty()
+        if node.plannedDropCount > 0 && !sourceCFGSetNodePlannedDrops(&mut result, copiedId, node.plannedDropCount):
+            return sourceCFGEmpty()
+        if node.exitKind != SOURCE_CFG_EXIT_UNKNOWN && !sourceCFGSetNodeExitKind(&mut result, copiedId, node.exitKind):
+            return sourceCFGEmpty()
+    for i in 0..source.edges.len():
+        edge: &SourceCFGEdge = &source.edges[i]
+        if !sourceCFGAddEdge(&mut result, edge.fromNode, edge.toNode, edge.edgeKind, edge.transferKind, edge.reachable, edge.isBackedge):
+            return sourceCFGEmpty()
+    if !sourceCFGFinalize(&mut result):
+        return sourceCFGEmpty()
+    sourceCFGMarkCoverageComplete(&mut result, source.topologyComplete)
+    return result
+
+# Build a source-body graph from the parser's sibling-linked statement list. Both branch edges
+# are conservatively feasible; a future typed feasibility pass may prune only proven-impossible
+# edges. Source node IDs are AST indices, while synthetic nodes use -1 and dedicated op kinds.
+sourceCFGBuildFromBody(ps: &Parser, bodyHead: i32) SourceCFG:
+    state: SourceCFGVisitorState = sourceCFGVisitorEmptyState()
+    entry: i32 = sourceCFGVisitorAddNode(&mut state, -1, SOURCE_CFG_VISITOR_NODE_ENTRY, true)
+    if entry < 0:
+        return sourceCFGEmpty()
+    state.cfg.entryNode = entry
+    initialIncoming: []i32 = sourceCFGVisitorSingleton(entry)
+    bodyTails: []i32 = sourceCFGVisitorVisitChain(ps, &mut state, bodyHead, &initialIncoming)
+    fallthroughReachable: bool = sourceCFGVisitorIncomingReachable(&state, &bodyTails)
+    fallthrough: i32 = sourceCFGVisitorAddNode(&mut state, -1, SOURCE_CFG_VISITOR_NODE_FALLTHROUGH_EXIT, fallthroughReachable)
+    if fallthrough < 0:
+        return sourceCFGEmpty()
+    if fallthroughReachable:
+        sourceCFGSetNodeExitKind(&mut state.cfg, fallthrough, SOURCE_CFG_EXIT_FALLTHROUGH)
+    if !sourceCFGVisitorConnectAll(&mut state, &bodyTails, fallthrough, SOURCE_CFG_VISITOR_EDGE_NEXT):
+        state.complete = false
+    if !sourceCFGFinalize(&mut state.cfg):
+        return sourceCFGEmpty()
+    sourceCFGMarkCoverageComplete(&mut state.cfg, state.complete)
+    return sourceCFGVisitorCloneFinalized(&state.cfg)
+
+sourceCFGVisitorHasReachableExit(cfg: &SourceCFG, exitKind: i32) bool:
+    for i in 0..cfg.nodes.len():
+        if cfg.nodes[i].reachable && cfg.nodes[i].successorCount == 0 && cfg.nodes[i].exitKind == exitKind:
+            return true
+    return false
+
+sourceCFGVisitorCountReachableKind(cfg: &SourceCFG, operationKind: i32) i32:
+    count: i32 = 0
+    for i in 0..cfg.nodes.len():
+        if cfg.nodes[i].reachable && cfg.nodes[i].operationKind == operationKind:
+            count = count + 1
+    return count
+
+sourceCFGVisitorCountReachableBackedges(cfg: &SourceCFG) i32:
+    count: i32 = 0
+    for i in 0..cfg.edges.len():
+        if cfg.edges[i].reachable && cfg.edges[i].isBackedge:
+            count = count + 1
+    return count
+
+# Cross-check source identity, explicit branch polarity, innermost loop jump destinations,
+# and terminal exits independently of the builder. This is intentionally a topology validator.
+sourceCFGVisitorSourceIdsWellFormed(ps: &Parser, cfg: &SourceCFG) bool:
+    for i in 0..cfg.nodes.len():
+        node: &SourceCFGNode = &cfg.nodes[i]
+        if node.sourceNodeId >= 0:
+            if (node.sourceNodeId as usize) >= ps.nodes.len() || ps.nodes[node.sourceNodeId as usize].kind != node.operationKind:
+                return false
+        elif node.operationKind < SOURCE_CFG_VISITOR_NODE_ENTRY:
+            return false
+    return true
+
+sourceCFGVisitorBranchEdgesWellFormed(cfg: &SourceCFG) bool:
+    for i in 0..cfg.nodes.len():
+        node: &SourceCFGNode = &cfg.nodes[i]
+        if !node.reachable || node.exitKind == SOURCE_CFG_EXIT_TRAP || node.exitKind == SOURCE_CFG_EXIT_UNREACHABLE || (node.operationKind != NK_If && node.operationKind != NK_While && node.operationKind != NK_For && node.operationKind != NK_Guard):
+            continue
+        trueCount: i32 = 0
+        falseCount: i32 = 0
+        for j in 0..cfg.edges.len():
+            edge: &SourceCFGEdge = &cfg.edges[j]
+            if !edge.reachable || edge.fromNode != node.nodeId:
+                continue
+            if edge.edgeKind == SOURCE_CFG_VISITOR_EDGE_TRUE:
+                trueCount = trueCount + 1
+            elif edge.edgeKind == SOURCE_CFG_VISITOR_EDGE_FALSE:
+                falseCount = falseCount + 1
+        if trueCount != 1 || falseCount != 1:
+            return false
+    return true
+
+sourceCFGVisitorJumpEdgesWellFormed(cfg: &SourceCFG) bool:
+    for i in 0..cfg.nodes.len():
+        node: &SourceCFGNode = &cfg.nodes[i]
+        if !node.reachable || (node.operationKind != NK_Break && node.operationKind != NK_Continue):
+            continue
+        found: bool = false
+        for j in 0..cfg.edges.len():
+            edge: &SourceCFGEdge = &cfg.edges[j]
+            if !edge.reachable || edge.fromNode != node.nodeId:
+                continue
+            if found:
+                return false
+            target: &SourceCFGNode = &cfg.nodes[edge.toNode as usize]
+            if node.operationKind == NK_Break:
+                if edge.edgeKind != SOURCE_CFG_VISITOR_EDGE_BREAK || target.operationKind != SOURCE_CFG_VISITOR_NODE_LOOP_EXIT || edge.isBackedge:
+                    return false
+            else:
+                if edge.edgeKind != SOURCE_CFG_VISITOR_EDGE_CONTINUE || (target.operationKind != NK_While && target.operationKind != NK_For) || !edge.isBackedge:
+                    return false
+            found = true
+        if !found:
+            return false
+    return true
+
+sourceCFGVisitorTerminalEdgesWellFormed(cfg: &SourceCFG) bool:
+    for i in 0..cfg.nodes.len():
+        node: &SourceCFGNode = &cfg.nodes[i]
+        if !node.reachable:
+            continue
+        if node.exitKind == SOURCE_CFG_EXIT_RETURN || node.exitKind == SOURCE_CFG_EXIT_TRAP || node.exitKind == SOURCE_CFG_EXIT_UNREACHABLE:
+            if node.successorCount != 0:
+                return false
+        if node.operationKind == NK_Return && node.exitKind != SOURCE_CFG_EXIT_RETURN && node.exitKind != SOURCE_CFG_EXIT_TRAP && node.exitKind != SOURCE_CFG_EXIT_UNREACHABLE:
+            return false
+        if node.exitKind == SOURCE_CFG_EXIT_TRAP || node.exitKind == SOURCE_CFG_EXIT_UNREACHABLE:
+            if node.operationKind != NK_ExprStmt && node.operationKind != NK_Return && node.operationKind != NK_If && node.operationKind != NK_While && node.operationKind != NK_For && node.operationKind != NK_Guard && node.operationKind != NK_Assign && node.operationKind != NK_ConstAssign:
+                return false
+    return true
+
+# Pass 91 typed coverage result. Even a structurally valid partial graph carries a stable reason
+# and source span; consumers must check coverageComplete before treating it as a full body CFG.
+sourceCFGVisitorKnownStatementKind(kind: i32) bool:
+    return kind == NK_ExprStmt || kind == NK_Assign || kind == NK_ConstAssign || kind == NK_Return || kind == NK_Continue || kind == NK_Break || kind == NK_If || kind == NK_While || kind == NK_For || kind == NK_Guard || kind == NK_ComptimeDecl || kind == NK_UnsafeBlock
+
+sourceCFGBuildBodyResult(ps: &Parser, bodyHead: i32) SourceCFGBodyBuildResult:
+    if bodyHead < -1 || bodyHead >= ps.nodes.len() as i32:
+        return sourceCFGEmptyBodyBuildResult()
+    cfg: SourceCFG = sourceCFGBuildFromBody(ps, bodyHead)
+    coverageStatus: i32 = SOURCE_CFG_BODY_COVERAGE_INCOMPLETE
+    reasonCode: i32 = SOURCE_CFG_BODY_REASON_NONE
+    offendingSourceNodeId: i32 = -1
+    sourceLine: i32 = 0
+    sourceColumn: i32 = 0
+    visitedStatementCount: i32 = 0
+    unsupportedStatementCount: i32 = 0
+    coverageComplete: bool = false
+    if !cfg.validated || !cfg.reachabilityVerified || !cfg.backedgesVerified:
+        reasonCode = SOURCE_CFG_BODY_REASON_TOPOLOGY
+    else:
+        for i in 0..cfg.nodes.len():
+            node: &SourceCFGNode = &cfg.nodes[i]
+            if node.sourceNodeId < 0:
+                continue
+            visitedStatementCount = visitedStatementCount + 1
+            kind: i32 = node.operationKind
+            if !sourceCFGVisitorKnownStatementKind(kind):
+                unsupportedStatementCount = unsupportedStatementCount + 1
+                if offendingSourceNodeId < 0:
+                    offendingSourceNodeId = node.sourceNodeId
+                    reasonCode = SOURCE_CFG_BODY_REASON_UNSUPPORTED_STATEMENT
+            if (kind == NK_Break || kind == NK_Continue) && node.reachable:
+                outgoing: i32 = 0
+                for j in 0..cfg.edges.len():
+                    if cfg.edges[j].reachable && cfg.edges[j].fromNode == node.nodeId:
+                        outgoing = outgoing + 1
+                if outgoing != 1 && offendingSourceNodeId < 0:
+                    offendingSourceNodeId = node.sourceNodeId
+                    reasonCode = SOURCE_CFG_BODY_REASON_INVALID_JUMP
+            if node.exitKind == SOURCE_CFG_EXIT_UNKNOWN && node.reachable && node.successorCount == 0 && offendingSourceNodeId < 0:
+                offendingSourceNodeId = node.sourceNodeId
+        if reasonCode == SOURCE_CFG_BODY_REASON_NONE && unsupportedStatementCount > 0:
+            reasonCode = SOURCE_CFG_BODY_REASON_UNSUPPORTED_STATEMENT
+        if reasonCode == SOURCE_CFG_BODY_REASON_NONE && !cfg.exitKindsComplete:
+            reasonCode = SOURCE_CFG_BODY_REASON_UNCLASSIFIED_EXIT
+            for i in 0..cfg.nodes.len():
+                node: &SourceCFGNode = &cfg.nodes[i]
+                if node.sourceNodeId >= 0 && (node.operationKind == NK_If || node.operationKind == NK_While || node.operationKind == NK_ExprStmt || node.operationKind == NK_Return || node.operationKind == NK_Assign) && node.reachable && node.successorCount == 0 && node.exitKind == SOURCE_CFG_EXIT_UNKNOWN:
+                    reasonCode = SOURCE_CFG_BODY_REASON_CONDITIONAL_TERMINAL
+                    if offendingSourceNodeId < 0:
+                        offendingSourceNodeId = node.sourceNodeId
+                    break
+        if reasonCode == SOURCE_CFG_BODY_REASON_NONE && (!sourceCFGVisitorSourceIdsWellFormed(ps, &cfg) || !sourceCFGVisitorBranchEdgesWellFormed(&cfg) || !sourceCFGVisitorJumpEdgesWellFormed(&cfg) || !sourceCFGVisitorTerminalEdgesWellFormed(&cfg)):
+            reasonCode = SOURCE_CFG_BODY_REASON_TOPOLOGY
+        if reasonCode == SOURCE_CFG_BODY_REASON_NONE && cfg.topologyComplete && cfg.exitKindsComplete:
+            coverageStatus = SOURCE_CFG_BODY_COVERAGE_COMPLETE
+            coverageComplete = true
+        elif reasonCode == SOURCE_CFG_BODY_REASON_NONE:
+            reasonCode = SOURCE_CFG_BODY_REASON_TOPOLOGY
+    if offendingSourceNodeId >= 0 && (offendingSourceNodeId as usize) < ps.nodes.len():
+        sourceLine = ps.nodes[offendingSourceNodeId as usize].line
+        sourceColumn = ps.nodes[offendingSourceNodeId as usize].col
+    return SourceCFGBodyBuildResult[cfg: sourceCFGVisitorCloneFinalized(&cfg), coverageStatus: coverageStatus, reasonCode: reasonCode, offendingSourceNodeId: offendingSourceNodeId, sourceLine: sourceLine, sourceColumn: sourceColumn, visitedStatementCount: visitedStatementCount, unsupportedStatementCount: unsupportedStatementCount, coverageComplete: coverageComplete]
+
+# Pass 92: typed ownership-event candidates are collected from actual AST nodes and attached to
+# their source CFG node. These are evidence records, not definitive MOVE/DROP instructions:
+# unresolved type/binding facts and call effects remain explicit and keep typed coverage false.
+comptime SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT = 0
+comptime SOURCE_CFG_OWNERSHIP_EVENT_READ = 1
+comptime SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET = 2
+comptime SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE = 3
+comptime SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE = 4
+comptime SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE = 5
+comptime SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT = 6
+comptime SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION = 7
+comptime SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN = 0
+comptime SOURCE_CFG_OWNERSHIP_TYPE_COPY = 1
+comptime SOURCE_CFG_OWNERSHIP_TYPE_BORROWED = 2
+comptime SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE = 3
+comptime SOURCE_CFG_OWNERSHIP_USE_READ = 1
+comptime SOURCE_CFG_OWNERSHIP_USE_TRANSFER = 2
+comptime SOURCE_CFG_OWNERSHIP_USE_RETURN = 3
+comptime SOURCE_CFG_OWNERSHIP_USE_BORROW = 4
+
+SourceCFGOwnershipEvent[eventId: i32, cfgNodeId: i32, sourceNodeId: i32, bindingDeclNodeId: i32, targetNameId: i32, expressionNodeId: i32, typeNodeId: i32, eventKind: i32, typeClass: i32, bindingResolved: bool, typeResolved: bool, line: i32, column: i32, semanticDispositionProven: bool]
+SourceCFGOwnershipAnalysis[events: []SourceCFGOwnershipEvent, sourceNodeCount: i32, typedExpressionCount: i32, transferCandidateCount: i32, borrowCandidateCount: i32, unknownEffectCount: i32, unresolvedTypeCount: i32, unresolvedBindingCount: i32, eventMapComplete: bool, typedOwnershipCoverageComplete: bool, validated: bool]
+
+sourceCFGOwnershipEmptyAnalysis() SourceCFGOwnershipAnalysis:
+    return SourceCFGOwnershipAnalysis[events: []SourceCFGOwnershipEvent, sourceNodeCount: 0, typedExpressionCount: 0, transferCandidateCount: 0, borrowCandidateCount: 0, unknownEffectCount: 0, unresolvedTypeCount: 0, unresolvedBindingCount: 0, eventMapComplete: false, typedOwnershipCoverageComplete: false, validated: false]
+
+sourceCFGOwnershipFindNode(cfg: &SourceCFG, sourceNodeId: i32) i32:
+    for i in 0..cfg.nodes.len():
+        if cfg.nodes[i].sourceNodeId == sourceNodeId:
+            return cfg.nodes[i].nodeId
+    return -1
+
+sourceCFGOwnershipTypeClass(ps: &Parser, typeNodeId: i32) i32:
+    if typeNodeId < 0 || (typeNodeId as usize) >= ps.nodes.len() || ps.nodes[typeNodeId as usize].kind != NK_Type:
+        return SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN
+    ty: &Node = &ps.nodes[typeNodeId as usize]
+    if (ty.flags & 4) != 0:
+        return SOURCE_CFG_OWNERSHIP_TYPE_BORROWED
+    if (ty.flags & (1 | 2 | 8 | 16 | 32 | 64)) != 0:
+        return SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN
+    if sourceCFGVisitorStringIs(ps, ty.s0, "bool") || sourceCFGVisitorStringIs(ps, ty.s0, "char") || sourceCFGVisitorStringIs(ps, ty.s0, "string") || sourceCFGVisitorStringIs(ps, ty.s0, "i8") || sourceCFGVisitorStringIs(ps, ty.s0, "i16") || sourceCFGVisitorStringIs(ps, ty.s0, "i32") || sourceCFGVisitorStringIs(ps, ty.s0, "i64") || sourceCFGVisitorStringIs(ps, ty.s0, "isize") || sourceCFGVisitorStringIs(ps, ty.s0, "u8") || sourceCFGVisitorStringIs(ps, ty.s0, "u16") || sourceCFGVisitorStringIs(ps, ty.s0, "u32") || sourceCFGVisitorStringIs(ps, ty.s0, "u64") || sourceCFGVisitorStringIs(ps, ty.s0, "usize") || sourceCFGVisitorStringIs(ps, ty.s0, "f32") || sourceCFGVisitorStringIs(ps, ty.s0, "f64"):
+        return SOURCE_CFG_OWNERSHIP_TYPE_COPY
+    if sourceCFGVisitorStringIs(ps, ty.s0, "View") || sourceCFGVisitorStringIs(ps, ty.s0, "EditView"):
+        return SOURCE_CFG_OWNERSHIP_TYPE_BORROWED
+    # Nominal/resource-looking values are candidates only. Registry traits and drop glue are
+    # not queried here, so this category must never be promoted to proven move/drop semantics.
+    return SOURCE_CFG_OWNERSHIP_TYPE_NONCOPY_CANDIDATE
+
+sourceCFGOwnershipTypeForExpression(ps: &Parser, expr: i32) i32:
+    if expr < 0 || (expr as usize) >= ps.nodeTypeByNode.len() || (expr as usize) >= ps.nodeTypeStateByNode.len() || ps.nodeTypeStateByNode[expr as usize] != 1:
+        return -1
+    return ps.nodeTypeByNode[expr as usize]
+
+sourceCFGOwnershipAppend(analysis: &mut SourceCFGOwnershipAnalysis, ps: &Parser, cfgNodeId: i32, sourceNodeId: i32, bindingDeclNodeId: i32, targetNameId: i32, exprNodeId: i32, typeNodeId: i32, eventKind: i32, typeClass: i32, line: i32, column: i32):
+    bindingResolved: bool = bindingDeclNodeId >= 0 && (bindingDeclNodeId as usize) < ps.nodes.len()
+    typeResolved: bool = typeNodeId >= 0 && (typeNodeId as usize) < ps.nodes.len() && ps.nodes[typeNodeId as usize].kind == NK_Type
+    event: SourceCFGOwnershipEvent = SourceCFGOwnershipEvent[eventId: analysis.events.len() as i32, cfgNodeId: cfgNodeId, sourceNodeId: sourceNodeId, bindingDeclNodeId: bindingDeclNodeId, targetNameId: targetNameId, expressionNodeId: exprNodeId, typeNodeId: typeNodeId, eventKind: eventKind, typeClass: typeClass, bindingResolved: bindingResolved, typeResolved: typeResolved, line: line, column: column, semanticDispositionProven: false]
+    analysis.events.push(event)
+    if exprNodeId >= 0:
+        analysis.typedExpressionCount = analysis.typedExpressionCount + 1
+    if eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+        analysis.transferCandidateCount = analysis.transferCandidateCount + 1
+        if !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+        analysis.borrowCandidateCount = analysis.borrowCandidateCount + 1
+        if !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET:
+        if targetNameId >= 0 && !bindingResolved:
+            analysis.unresolvedBindingCount = analysis.unresolvedBindingCount + 1
+        if !typeResolved || typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+            analysis.unresolvedTypeCount = analysis.unresolvedTypeCount + 1
+    elif eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+        analysis.unknownEffectCount = analysis.unknownEffectCount + 1
+
+# Walk the expression tree in evaluation order. Only a root identifier in a return/assignment
+# context receives a transfer candidate; nested identifiers remain reads unless an explicit
+# address-of node marks a borrow candidate. Calls are unknown ownership effects because parameter
+# passing and result lifetimes require callable/type/registry semantics not available in this pass.
+sourceCFGOwnershipWalkExpr(ps: &Parser, analysis: &mut SourceCFGOwnershipAnalysis, cfgNodeId: i32, sourceNodeId: i32, expr: i32, useKind: i32, depth: i32):
+    if expr < 0:
+        return
+    if (expr as usize) >= ps.nodes.len() || depth > 64:
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, -1, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN, 0, 0)
+        analysis.eventMapComplete = false
+        return
+    node: &Node = &ps.nodes[expr as usize]
+    resolvedType: i32 = sourceCFGOwnershipTypeForExpression(ps, expr)
+    typeClass: i32 = sourceCFGOwnershipTypeClass(ps, resolvedType)
+    if node.kind == NK_Identifier:
+        bindingDecl: i32 = -1
+        if (expr as usize) < ps.nodeBindingByNode.len():
+            bindingDecl = ps.nodeBindingByNode[expr as usize]
+        kind: i32 = SOURCE_CFG_OWNERSHIP_EVENT_READ
+        if useKind == SOURCE_CFG_OWNERSHIP_USE_BORROW:
+            kind = SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE
+        elif useKind == SOURCE_CFG_OWNERSHIP_USE_RETURN:
+            if typeClass == SOURCE_CFG_OWNERSHIP_TYPE_COPY:
+                kind = SOURCE_CFG_OWNERSHIP_EVENT_READ
+            else:
+                kind = SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE
+        elif useKind == SOURCE_CFG_OWNERSHIP_USE_TRANSFER:
+            if typeClass == SOURCE_CFG_OWNERSHIP_TYPE_COPY:
+                kind = SOURCE_CFG_OWNERSHIP_EVENT_READ
+            else:
+                kind = SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, bindingDecl, node.s0, expr, resolvedType, kind, typeClass, node.line, node.col)
+        return
+    if node.kind == NK_Call:
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT, typeClass, node.line, node.col)
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.d, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        arg: i32 = node.e
+        while arg >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, arg, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+            arg = ps.nodes[arg as usize].next
+        return
+    if node.kind == NK_UnaryOp:
+        unaryUse: i32 = SOURCE_CFG_OWNERSHIP_USE_READ
+        if sourceCFGVisitorStringIs(ps, node.s1, "&") || sourceCFGVisitorStringIs(ps, node.s1, "&mut"):
+            unaryUse = SOURCE_CFG_OWNERSHIP_USE_BORROW
+        elif useKind == SOURCE_CFG_OWNERSHIP_USE_TRANSFER:
+            unaryUse = SOURCE_CFG_OWNERSHIP_USE_TRANSFER
+        elif useKind == SOURCE_CFG_OWNERSHIP_USE_RETURN:
+            unaryUse = SOURCE_CFG_OWNERSHIP_USE_RETURN
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.h, unaryUse, depth + 1)
+        return
+    if node.kind == NK_BinaryOp:
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.b, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.c, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        return
+    if node.kind == NK_FieldAccess:
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.f, useKind, depth + 1)
+        if useKind == SOURCE_CFG_OWNERSHIP_USE_TRANSFER || useKind == SOURCE_CFG_OWNERSHIP_USE_RETURN:
+            sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, node.s2, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, typeClass, node.line, node.col)
+        return
+    if node.kind == NK_Index || node.kind == NK_Slice:
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.f, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        arg2: i32 = node.e
+        while arg2 >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, arg2, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+            arg2 = ps.nodes[arg2 as usize].next
+        return
+    if node.kind == NK_Cast || node.kind == NK_OkLit || node.kind == NK_ErrLit:
+        child: i32 = node.h
+        childUse: i32 = SOURCE_CFG_OWNERSHIP_USE_READ
+        if useKind == SOURCE_CFG_OWNERSHIP_USE_TRANSFER:
+            childUse = SOURCE_CFG_OWNERSHIP_USE_TRANSFER
+        elif useKind == SOURCE_CFG_OWNERSHIP_USE_RETURN:
+            childUse = SOURCE_CFG_OWNERSHIP_USE_RETURN
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, child, childUse, depth + 1)
+        return
+    if node.kind == NK_ArrayLit:
+        item: i32 = node.e
+        while item >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, item, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+            item = ps.nodes[item as usize].next
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, typeClass, node.line, node.col)
+        return
+    if node.kind == NK_StructLit:
+        structFieldNodeId: i32 = node.g
+        while structFieldNodeId >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, ps.nodes[structFieldNodeId as usize].a, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+            structFieldNodeId = ps.nodes[structFieldNodeId as usize].next
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, typeClass, node.line, node.col)
+        return
+    if node.kind == NK_ArenaAlloc:
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.h, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.i, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, typeClass, node.line, node.col)
+        return
+    if node.kind == NK_IsMatch:
+        sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, sourceNodeId, node.b, SOURCE_CFG_OWNERSHIP_USE_READ, depth + 1)
+        return
+    if node.kind == NK_IntLit || node.kind == NK_FloatLit || node.kind == NK_BoolLit || node.kind == NK_StringLit || node.kind == NK_NoneLit:
+        return
+    sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, sourceNodeId, -1, -1, expr, resolvedType, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, typeClass, node.line, node.col)
+
+sourceCFGOwnershipCollectForStatement(ps: &Parser, analysis: &mut SourceCFGOwnershipAnalysis, cfgNodeId: i32, stmt: i32):
+    source: &Node = &ps.nodes[stmt as usize]
+    sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, stmt, -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN, source.line, source.col)
+    if source.kind == NK_Assign || source.kind == NK_ConstAssign:
+        targetBinding: i32 = -1
+        targetType: i32 = source.b
+        if source.a >= 0 && (source.a as usize) < ps.nodes.len() && ps.nodes[source.a as usize].kind == NK_Identifier:
+            targetBinding = ps.nodeBindingByNode[source.a as usize]
+            if targetType < 0:
+                targetType = sourceCFGOwnershipTypeForExpression(ps, source.a)
+        # Assignment evaluation order is RHS first, then target write/reinitialization. The
+        # event stream preserves that order so replay never restores a target before observing
+        # a possible transfer from its RHS.
+        useKind: i32 = SOURCE_CFG_OWNERSHIP_USE_TRANSFER
+        rhs: i32 = source.c
+        if rhs >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, rhs, useKind, 0)
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, stmt, targetBinding, source.s0, source.a, targetType, SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET, sourceCFGOwnershipTypeClass(ps, targetType), source.line, source.col)
+    elif source.kind == NK_Return:
+        if source.a >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.a, SOURCE_CFG_OWNERSHIP_USE_RETURN, 0)
+    elif source.kind == NK_ExprStmt:
+        if source.a >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.a, SOURCE_CFG_OWNERSHIP_USE_READ, 0)
+    elif source.kind == NK_If || source.kind == NK_While:
+        if source.a >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.a, SOURCE_CFG_OWNERSHIP_USE_READ, 0)
+    elif source.kind == NK_For:
+        if source.d >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.d, SOURCE_CFG_OWNERSHIP_USE_READ, 0)
+        if source.e >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.e, SOURCE_CFG_OWNERSHIP_USE_READ, 0)
+    elif source.kind == NK_Guard:
+        if source.h >= 0:
+            sourceCFGOwnershipWalkExpr(ps, analysis, cfgNodeId, stmt, source.h, SOURCE_CFG_OWNERSHIP_USE_READ, 0)
+    elif source.kind != NK_Break && source.kind != NK_Continue && source.kind != NK_UnsafeBlock && source.kind != NK_ComptimeDecl:
+        sourceCFGOwnershipAppend(analysis, ps, cfgNodeId, stmt, -1, -1, -1, -1, SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION, SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN, source.line, source.col)
+
+sourceCFGVisitorCollectOwnershipAnalysis(ps: &Parser, cfg: &SourceCFG) SourceCFGOwnershipAnalysis:
+    analysis: SourceCFGOwnershipAnalysis = sourceCFGOwnershipEmptyAnalysis()
+    if !cfg.validated:
+        return sourceCFGOwnershipEmptyAnalysis()
+    analysis.eventMapComplete = true
+    for cfgNodeIndex in 0..cfg.nodes.len():
+        cfgNode: &SourceCFGNode = &cfg.nodes[cfgNodeIndex]
+        if cfgNode.sourceNodeId < 0:
+            continue
+        if (cfgNode.sourceNodeId as usize) >= ps.nodes.len():
+            analysis.eventMapComplete = false
+            analysis.unknownEffectCount = analysis.unknownEffectCount + 1
+            continue
+        analysis.sourceNodeCount = analysis.sourceNodeCount + 1
+        sourceCFGOwnershipCollectForStatement(ps, &mut analysis, cfgNode.nodeId, cfgNode.sourceNodeId)
+    analysis.validated = analysis.eventMapComplete && analysis.sourceNodeCount >= 0
+    analysis.typedOwnershipCoverageComplete = analysis.validated && analysis.unknownEffectCount == 0 && analysis.unresolvedBindingCount == 0 && analysis.unresolvedTypeCount == 0
+    return analysis
+
+sourceCFGOwnershipAnalysisWellFormed(ps: &Parser, cfg: &SourceCFG, analysis: &SourceCFGOwnershipAnalysis) bool:
+    if !cfg.validated || !analysis.validated || !analysis.eventMapComplete || analysis.sourceNodeCount < 0 || (analysis.events.len() as i32) < analysis.sourceNodeCount:
+        return false
+    statementEvents: i32 = 0
+    transferCount: i32 = 0
+    borrowCount: i32 = 0
+    unknownCount: i32 = 0
+    unresolvedTypeCount: i32 = 0
+    unresolvedBindingCount: i32 = 0
+    for eventIndex in 0..analysis.events.len():
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.eventId != eventIndex as i32 || event.cfgNodeId < 0 || (event.cfgNodeId as usize) >= cfg.nodes.len() || cfg.nodes[event.cfgNodeId as usize].sourceNodeId != event.sourceNodeId || event.sourceNodeId < 0 || (event.sourceNodeId as usize) >= ps.nodes.len():
+            return false
+        if event.line != ps.nodes[event.sourceNodeId as usize].line && event.expressionNodeId < 0:
+            return false
+        if event.bindingResolved && (event.bindingDeclNodeId < 0 || (event.bindingDeclNodeId as usize) >= ps.nodes.len()):
+            return false
+        if event.typeResolved && (event.typeNodeId < 0 || (event.typeNodeId as usize) >= ps.nodes.len() || ps.nodes[event.typeNodeId as usize].kind != NK_Type):
+            return false
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_STATEMENT:
+            statementEvents = statementEvents + 1
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+            transferCount = transferCount + 1
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+            borrowCount = borrowCount + 1
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+            unknownCount = unknownCount + 1
+        if (event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET) && (!event.typeResolved || event.typeClass == SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN):
+            unresolvedTypeCount = unresolvedTypeCount + 1
+        if ((event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE) && !event.bindingResolved) || (event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET && event.targetNameId >= 0 && !event.bindingResolved):
+            unresolvedBindingCount = unresolvedBindingCount + 1
+        if event.semanticDispositionProven:
+            return false
+    if statementEvents != analysis.sourceNodeCount || transferCount != analysis.transferCandidateCount || borrowCount != analysis.borrowCandidateCount || unknownCount != analysis.unknownEffectCount || unresolvedTypeCount != analysis.unresolvedTypeCount || unresolvedBindingCount != analysis.unresolvedBindingCount:
+        return false
+    if analysis.typedOwnershipCoverageComplete != (analysis.validated && analysis.unknownEffectCount == 0 && analysis.unresolvedBindingCount == 0 && analysis.unresolvedTypeCount == 0):
+        return false
+    return true
+
+# Pass 93: bounded edge-sensitive replay of typed ownership-event *candidates*.
+# The lattice retains uncertainty: candidate moves are not promoted to proven moves, and
+# unknown call effects poison tracked states. This is evidence for the audit gate only.
+comptime SOURCE_CFG_REPLAY_UNREACHED = 0
+comptime SOURCE_CFG_REPLAY_LIVE = 1
+comptime SOURCE_CFG_REPLAY_MOVE_CANDIDATE = 2
+comptime SOURCE_CFG_REPLAY_MAYBE_MOVED = 3
+comptime SOURCE_CFG_REPLAY_UNKNOWN = 4
+
+# Borrow replay is a separate evidence lattice: it never reuses move-state values. Because this
+# pass has no proven end-of-loan transition for every syntax/path, BORROW_CANDIDATE means only
+# "a borrow may have been introduced"; it is not a proof that a runtime loan remains active.
+comptime SOURCE_CFG_BORROW_REPLAY_UNREACHED = 0
+comptime SOURCE_CFG_BORROW_REPLAY_NONE_OBSERVED = 1
+comptime SOURCE_CFG_BORROW_REPLAY_CANDIDATE = 2
+comptime SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE = 3
+comptime SOURCE_CFG_BORROW_REPLAY_UNKNOWN = 4
+
+SourceCFGOwnershipReplay[bindingDeclNodeIds: []i32, nodeEventStarts: []i32, nodeEventEnds: []i32, nodeInputStates: []i32, nodeOutputStates: []i32, edgeOutputStates: []i32, nodeBorrowInputStates: []i32, nodeBorrowOutputStates: []i32, edgeBorrowOutputStates: []i32, bindingCount: i32, nodeCount: i32, edgeCount: i32, iterations: i32, candidateMoveCount: i32, candidateReturnCount: i32, candidateBorrowCount: i32, candidateReadAfterMoveCount: i32, joinedMaybeMovedCount: i32, unknownStateCount: i32, joinedMaybeBorrowedCount: i32, unknownBorrowStateCount: i32, candidateMoveWhileBorrowMayBeActiveCount: i32, entrySnapshotSeedCount: i32, entrySnapshotMatchedCount: i32, entrySnapshotUnmatchedCount: i32, entrySnapshotValidated: bool, entryBorrowSeedCount: i32, entryBorrowMatchedCount: i32, entryBorrowUnmatchedCount: i32, entryBorrowSnapshotValidated: bool, mappingComplete: bool, converged: bool, borrowCandidateReplayValidated: bool, borrowCandidateSemanticDispositionProven: bool, semanticDispositionProven: bool, validated: bool]
+
+sourceCFGOwnershipReplayEmpty() SourceCFGOwnershipReplay:
+    return SourceCFGOwnershipReplay[bindingDeclNodeIds: []i32, nodeEventStarts: []i32, nodeEventEnds: []i32, nodeInputStates: []i32, nodeOutputStates: []i32, edgeOutputStates: []i32, nodeBorrowInputStates: []i32, nodeBorrowOutputStates: []i32, edgeBorrowOutputStates: []i32, bindingCount: 0, nodeCount: 0, edgeCount: 0, iterations: 0, candidateMoveCount: 0, candidateReturnCount: 0, candidateBorrowCount: 0, candidateReadAfterMoveCount: 0, joinedMaybeMovedCount: 0, unknownStateCount: 0, joinedMaybeBorrowedCount: 0, unknownBorrowStateCount: 0, candidateMoveWhileBorrowMayBeActiveCount: 0, entrySnapshotSeedCount: 0, entrySnapshotMatchedCount: 0, entrySnapshotUnmatchedCount: 0, entrySnapshotValidated: false, entryBorrowSeedCount: 0, entryBorrowMatchedCount: 0, entryBorrowUnmatchedCount: 0, entryBorrowSnapshotValidated: false, mappingComplete: false, converged: false, borrowCandidateReplayValidated: false, borrowCandidateSemanticDispositionProven: false, semanticDispositionProven: false, validated: false]
+
+sourceCFGOwnershipReplayFindBinding(bindingIds: &[]i32, bindingDeclNodeId: i32) i32:
+    for i in 0..bindingIds.len():
+        if bindingIds[i] == bindingDeclNodeId:
+            return i as i32
+    return -1
+
+sourceCFGOwnershipReplayJoinState(left: i32, right: i32) i32:
+    if left == SOURCE_CFG_REPLAY_UNREACHED:
+        return right
+    if right == SOURCE_CFG_REPLAY_UNREACHED:
+        return left
+    if left == right:
+        return left
+    if left == SOURCE_CFG_REPLAY_UNKNOWN || right == SOURCE_CFG_REPLAY_UNKNOWN:
+        return SOURCE_CFG_REPLAY_UNKNOWN
+    if left == SOURCE_CFG_REPLAY_MAYBE_MOVED || right == SOURCE_CFG_REPLAY_MAYBE_MOVED:
+        return SOURCE_CFG_REPLAY_MAYBE_MOVED
+    # LIVE versus MOVE_CANDIDATE is a path disagreement, not proof of a move.
+    return SOURCE_CFG_REPLAY_MAYBE_MOVED
+
+sourceCFGOwnershipReplayJoinBorrowState(left: i32, right: i32) i32:
+    if left == SOURCE_CFG_BORROW_REPLAY_UNREACHED:
+        return right
+    if right == SOURCE_CFG_BORROW_REPLAY_UNREACHED:
+        return left
+    if left == right:
+        return left
+    if left == SOURCE_CFG_BORROW_REPLAY_UNKNOWN || right == SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+        return SOURCE_CFG_BORROW_REPLAY_UNKNOWN
+    if left == SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE || right == SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE:
+        return SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE
+    # A borrow candidate on only some paths means path-dependent potential activity.
+    return SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE
+
+sourceCFGOwnershipReplayApplyBorrowEvents(analysis: &SourceCFGOwnershipAnalysis, nodeId: i32, bindingDeclNodeId: i32, inputState: i32, eventStart: i32, eventEnd: i32) i32:
+    state: i32 = inputState
+    for eventIndex in eventStart..eventEnd:
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.cfgNodeId != nodeId:
+            continue
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+            state = SOURCE_CFG_BORROW_REPLAY_UNKNOWN
+        elif event.bindingResolved && event.bindingDeclNodeId == bindingDeclNodeId && event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+            if state == SOURCE_CFG_BORROW_REPLAY_NONE_OBSERVED || state == SOURCE_CFG_BORROW_REPLAY_UNREACHED:
+                state = SOURCE_CFG_BORROW_REPLAY_CANDIDATE
+            elif state == SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE || state == SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+                state = state
+    return state
+
+sourceCFGOwnershipReplayFlatIndex(nodeId: i32, bindingIndex: i32, bindingCount: i32) usize:
+    return (nodeId * bindingCount + bindingIndex) as usize
+
+sourceCFGOwnershipReplayEdgeFlatIndex(edgeId: i32, bindingIndex: i32, bindingCount: i32) usize:
+    return (edgeId * bindingCount + bindingIndex) as usize
+
+sourceCFGOwnershipReplayApplyNodeEvents(analysis: &SourceCFGOwnershipAnalysis, nodeId: i32, bindingDeclNodeId: i32, inputState: i32, eventStart: i32, eventEnd: i32) i32:
+    state: i32 = inputState
+    for eventIndex in eventStart..eventEnd:
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.cfgNodeId != nodeId:
+            continue
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+            state = SOURCE_CFG_REPLAY_UNKNOWN
+        elif event.bindingResolved && event.bindingDeclNodeId == bindingDeclNodeId:
+            if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_WRITE_TARGET:
+                if event.typeResolved && event.typeClass != SOURCE_CFG_OWNERSHIP_TYPE_UNKNOWN:
+                    state = SOURCE_CFG_REPLAY_LIVE
+                else:
+                    state = SOURCE_CFG_REPLAY_UNKNOWN
+            elif event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+                if state == SOURCE_CFG_REPLAY_UNKNOWN:
+                    state = SOURCE_CFG_REPLAY_UNKNOWN
+                elif state == SOURCE_CFG_REPLAY_MAYBE_MOVED:
+                    state = SOURCE_CFG_REPLAY_MAYBE_MOVED
+                else:
+                    # Candidate-only state. It never implies that the move is semantically valid.
+                    state = SOURCE_CFG_REPLAY_MOVE_CANDIDATE
+    return state
+
+sourceCFGOwnershipReplaySeedIndex(bindingDeclNodeIds: &[]i32, bindingDeclNodeId: i32) i32:
+    if bindingDeclNodeId < 0:
+        return -1
+    for i in 0..bindingDeclNodeIds.len():
+        if bindingDeclNodeIds[i] == bindingDeclNodeId:
+            return i as i32
+    return -1
+
+sourceCFGOwnershipReplaySeedState(nativeMoveState: i32) i32:
+    if nativeMoveState == 0:
+        return SOURCE_CFG_REPLAY_LIVE
+    if nativeMoveState == 1:
+        # A native MOVED fact is preserved as a replay candidate, not upgraded into an
+        # independently proven disposition.
+        return SOURCE_CFG_REPLAY_MOVE_CANDIDATE
+    if nativeMoveState == 2:
+        return SOURCE_CFG_REPLAY_MAYBE_MOVED
+    return SOURCE_CFG_REPLAY_UNKNOWN
+
+sourceCFGOwnershipReplay(ps: &Parser, cfg: &SourceCFG, analysis: &SourceCFGOwnershipAnalysis) SourceCFGOwnershipReplay:
+    emptySeedIds: []i32 = []i32
+    emptySeedStates: []i32 = []i32
+    return sourceCFGOwnershipReplayWithEntrySnapshot(ps, cfg, analysis, &emptySeedIds, &emptySeedStates)
+
+# Pass 94: seed replay from the native BodyEnv snapshot using parser binding declaration IDs.
+# Names are intentionally not accepted as identities because shadowed locals may share spelling.
+sourceCFGOwnershipReplayWithEntrySnapshot(ps: &Parser, cfg: &SourceCFG, analysis: &SourceCFGOwnershipAnalysis, entryBindingDeclNodeIds: &[]i32, entryNativeMoveStates: &[]i32) SourceCFGOwnershipReplay:
+    emptyBorrowOwners: []i32 = []i32
+    return sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(ps, cfg, analysis, entryBindingDeclNodeIds, entryNativeMoveStates, &emptyBorrowOwners, true)
+
+# Pass 95: seed active native borrow owners by declaration identity, independently of move state.
+# Completeness is supplied by BodyGuard because BodyBorrow currently stores owner names, not IDs;
+# an ambiguous shadowed-name mapping must therefore fail closed before entering this function.
+sourceCFGOwnershipReplayWithEntrySnapshotAndBorrows(ps: &Parser, cfg: &SourceCFG, analysis: &SourceCFGOwnershipAnalysis, entryBindingDeclNodeIds: &[]i32, entryNativeMoveStates: &[]i32, entryBorrowOwnerDeclNodeIds: &[]i32, entryBorrowSnapshotComplete: bool) SourceCFGOwnershipReplay:
+    replay: SourceCFGOwnershipReplay = sourceCFGOwnershipReplayEmpty()
+    if entryBindingDeclNodeIds.len() != entryNativeMoveStates.len() || !entryBorrowSnapshotComplete:
+        return sourceCFGOwnershipReplayEmpty()
+    replay.entrySnapshotValidated = true
+    replay.entryBorrowSnapshotValidated = true
+    for seedIndex in 0..entryBindingDeclNodeIds.len():
+        seedBindingId: i32 = entryBindingDeclNodeIds[seedIndex]
+        seedState: i32 = entryNativeMoveStates[seedIndex]
+        if seedBindingId < 0:
+            continue
+        if (seedBindingId as usize) >= ps.nodes.len() || seedState < 0 || seedState > 2:
+            return sourceCFGOwnershipReplayEmpty()
+        replay.entrySnapshotSeedCount = replay.entrySnapshotSeedCount + 1
+        for priorSeedIndex in 0..seedIndex:
+            if entryBindingDeclNodeIds[priorSeedIndex] == seedBindingId:
+                # Duplicate declaration identity means the snapshot cannot safely choose
+                # between shadowed or copied native locals.
+                return sourceCFGOwnershipReplayEmpty()
+    for borrowSeedIndex in 0..entryBorrowOwnerDeclNodeIds.len():
+        borrowBindingId: i32 = entryBorrowOwnerDeclNodeIds[borrowSeedIndex]
+        if borrowBindingId < 0 || (borrowBindingId as usize) >= ps.nodes.len():
+            return sourceCFGOwnershipReplayEmpty()
+        duplicateBorrowSeed: bool = false
+        for earlierBorrowSeed in 0..borrowSeedIndex:
+            if entryBorrowOwnerDeclNodeIds[earlierBorrowSeed] == borrowBindingId:
+                duplicateBorrowSeed = true
+                break
+        if !duplicateBorrowSeed:
+            replay.entryBorrowSeedCount = replay.entryBorrowSeedCount + 1
+    if !cfg.validated || !cfg.reachabilityVerified || !cfg.backedgesVerified || !analysis.validated || !analysis.eventMapComplete:
+        return sourceCFGOwnershipReplayEmpty()
+    replay.nodeCount = cfg.nodes.len() as i32
+    replay.edgeCount = cfg.edges.len() as i32
+    replay.mappingComplete = true
+    # Only identities explicitly resolved by the parser are tracked. We do not bind by spelling.
+    previousEventNodeId: i32 = -1
+    for eventIndex in 0..analysis.events.len():
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.eventId != eventIndex as i32 || event.cfgNodeId < 0 || (event.cfgNodeId as usize) >= cfg.nodes.len() || event.sourceNodeId != cfg.nodes[event.cfgNodeId as usize].sourceNodeId || event.cfgNodeId < previousEventNodeId:
+            replay.mappingComplete = false
+        previousEventNodeId = event.cfgNodeId
+        if event.bindingResolved:
+            if event.bindingDeclNodeId < 0 || (event.bindingDeclNodeId as usize) >= ps.nodes.len():
+                replay.mappingComplete = false
+            elif sourceCFGOwnershipReplayFindBinding(&replay.bindingDeclNodeIds, event.bindingDeclNodeId) < 0:
+                replay.bindingDeclNodeIds.push(event.bindingDeclNodeId)
+        if event.semanticDispositionProven:
+            replay.mappingComplete = false
+    for borrowSeedIndex in 0..entryBorrowOwnerDeclNodeIds.len():
+        borrowBindingId: i32 = entryBorrowOwnerDeclNodeIds[borrowSeedIndex]
+        if sourceCFGOwnershipReplayFindBinding(&replay.bindingDeclNodeIds, borrowBindingId) < 0:
+            replay.bindingDeclNodeIds.push(borrowBindingId)
+    replay.bindingCount = replay.bindingDeclNodeIds.len() as i32
+    for i in 0..replay.nodeCount:
+        replay.nodeEventStarts.push(-1)
+        replay.nodeEventEnds.push(-1)
+    for eventIndex in 0..analysis.events.len():
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.cfgNodeId < 0 || (event.cfgNodeId as usize) >= cfg.nodes.len():
+            replay.mappingComplete = false
+        else:
+            nodeIndex: usize = event.cfgNodeId as usize
+            if replay.nodeEventStarts[nodeIndex] < 0:
+                replay.nodeEventStarts[nodeIndex] = eventIndex as i32
+            replay.nodeEventEnds[nodeIndex] = eventIndex as i32 + 1
+    if !replay.mappingComplete:
+        return sourceCFGOwnershipReplayEmpty()
+    for seedIndex in 0..entryBindingDeclNodeIds.len():
+        seedBindingId: i32 = entryBindingDeclNodeIds[seedIndex]
+        if seedBindingId < 0:
+            continue
+        if sourceCFGOwnershipReplayFindBinding(&replay.bindingDeclNodeIds, seedBindingId) >= 0:
+            replay.entrySnapshotMatchedCount = replay.entrySnapshotMatchedCount + 1
+        else:
+            replay.entrySnapshotUnmatchedCount = replay.entrySnapshotUnmatchedCount + 1
+    for borrowSeedIndex in 0..entryBorrowOwnerDeclNodeIds.len():
+        borrowBindingId: i32 = entryBorrowOwnerDeclNodeIds[borrowSeedIndex]
+        duplicateBorrowSeed: bool = false
+        for earlierBorrowSeed in 0..borrowSeedIndex:
+            if entryBorrowOwnerDeclNodeIds[earlierBorrowSeed] == borrowBindingId:
+                duplicateBorrowSeed = true
+                break
+        if !duplicateBorrowSeed:
+            if sourceCFGOwnershipReplayFindBinding(&replay.bindingDeclNodeIds, borrowBindingId) >= 0:
+                replay.entryBorrowMatchedCount = replay.entryBorrowMatchedCount + 1
+            else:
+                replay.entryBorrowUnmatchedCount = replay.entryBorrowUnmatchedCount + 1
+    for i in 0..(replay.nodeCount * replay.bindingCount):
+        replay.nodeInputStates.push(SOURCE_CFG_REPLAY_UNREACHED)
+        replay.nodeOutputStates.push(SOURCE_CFG_REPLAY_UNREACHED)
+        replay.nodeBorrowInputStates.push(SOURCE_CFG_BORROW_REPLAY_UNREACHED)
+        replay.nodeBorrowOutputStates.push(SOURCE_CFG_BORROW_REPLAY_UNREACHED)
+    for i in 0..(replay.edgeCount * replay.bindingCount):
+        replay.edgeOutputStates.push(SOURCE_CFG_REPLAY_UNREACHED)
+        replay.edgeBorrowOutputStates.push(SOURCE_CFG_BORROW_REPLAY_UNREACHED)
+
+    # Pass 94: index incoming/outgoing edges once. A naive node-by-binding replay rescanned the
+    # entire edge list for every node in every fixed-point iteration (O(V * B * E * I)). These
+    # compact adjacency ranges keep the inner transfer cost proportional to the real degree.
+    incomingCounts: []i32 = []i32
+    outgoingCounts: []i32 = []i32
+    incomingStarts: []i32 = []i32
+    incomingEnds: []i32 = []i32
+    outgoingStarts: []i32 = []i32
+    outgoingEnds: []i32 = []i32
+    incomingEdgeIds: []i32 = []i32
+    outgoingEdgeIds: []i32 = []i32
+    incomingCursor: []i32 = []i32
+    outgoingCursor: []i32 = []i32
+    for nodeIndex in 0..cfg.nodes.len():
+        incomingCounts.push(0)
+        outgoingCounts.push(0)
+        incomingStarts.push(0)
+        incomingEnds.push(0)
+        outgoingStarts.push(0)
+        outgoingEnds.push(0)
+        incomingCursor.push(0)
+        outgoingCursor.push(0)
+    for edgeIndex in 0..cfg.edges.len():
+        edge: &SourceCFGEdge = &cfg.edges[edgeIndex]
+        if edge.reachable:
+            incomingCounts[edge.toNode as usize] = incomingCounts[edge.toNode as usize] + 1
+            outgoingCounts[edge.fromNode as usize] = outgoingCounts[edge.fromNode as usize] + 1
+        incomingEdgeIds.push(-1)
+        outgoingEdgeIds.push(-1)
+    incomingTotal: i32 = 0
+    outgoingTotal: i32 = 0
+    for nodeIndex in 0..cfg.nodes.len():
+        incomingStarts[nodeIndex] = incomingTotal
+        incomingTotal = incomingTotal + incomingCounts[nodeIndex]
+        incomingEnds[nodeIndex] = incomingTotal
+        incomingCursor[nodeIndex] = incomingStarts[nodeIndex]
+        outgoingStarts[nodeIndex] = outgoingTotal
+        outgoingTotal = outgoingTotal + outgoingCounts[nodeIndex]
+        outgoingEnds[nodeIndex] = outgoingTotal
+        outgoingCursor[nodeIndex] = outgoingStarts[nodeIndex]
+    for edgeIndex in 0..cfg.edges.len():
+        edge: &SourceCFGEdge = &cfg.edges[edgeIndex]
+        if !edge.reachable:
+            continue
+        inPosition: i32 = incomingCursor[edge.toNode as usize]
+        incomingEdgeIds[inPosition as usize] = edgeIndex as i32
+        incomingCursor[edge.toNode as usize] = inPosition + 1
+        outPosition: i32 = outgoingCursor[edge.fromNode as usize]
+        outgoingEdgeIds[outPosition as usize] = edgeIndex as i32
+        outgoingCursor[edge.fromNode as usize] = outPosition + 1
+
+    # Finite lattice: each binding/node state can rise through at most four states. The generous
+    # bound catches malformed graphs without permitting unbounded analysis time.
+    maxIterations: i32 = replay.nodeCount * (replay.bindingCount + 1) * 8 + 16
+    if maxIterations < 16:
+        maxIterations = 16
+    if maxIterations > 8192:
+        maxIterations = 8192
+    for iteration in 0..maxIterations:
+        changed: bool = false
+        replay.iterations = iteration + 1
+        for nodeIndex in 0..cfg.nodes.len():
+            node: &SourceCFGNode = &cfg.nodes[nodeIndex]
+            if !node.reachable:
+                continue
+            for bindingIndex in 0..replay.bindingDeclNodeIds.len():
+                bindingDeclNodeId: i32 = replay.bindingDeclNodeIds[bindingIndex]
+                joined: i32 = SOURCE_CFG_REPLAY_UNREACHED
+                if node.nodeId == cfg.entryNode:
+                    seedIndex: i32 = sourceCFGOwnershipReplaySeedIndex(entryBindingDeclNodeIds, bindingDeclNodeId)
+                    if seedIndex >= 0:
+                        joined = sourceCFGOwnershipReplaySeedState(entryNativeMoveStates[seedIndex as usize])
+                    # When no native snapshot was supplied, preserve the old standalone behavior
+                    # where formal parameters are the only known-live entry bindings.
+                    elif entryBindingDeclNodeIds.len() == 0 && ps.nodes[bindingDeclNodeId as usize].kind == NK_Param:
+                        joined = SOURCE_CFG_REPLAY_LIVE
+                incomingPosition: i32 = incomingStarts[nodeIndex]
+                while incomingPosition < incomingEnds[nodeIndex]:
+                    edgeIndex: usize = incomingEdgeIds[incomingPosition as usize] as usize
+                    edge: &SourceCFGEdge = &cfg.edges[edgeIndex]
+                    edgeIndexFlat: usize = sourceCFGOwnershipReplayEdgeFlatIndex(edge.edgeId, bindingIndex as i32, replay.bindingCount)
+                    joined = sourceCFGOwnershipReplayJoinState(joined, replay.edgeOutputStates[edgeIndexFlat])
+                    incomingPosition = incomingPosition + 1
+                nodeFlat: usize = sourceCFGOwnershipReplayFlatIndex(node.nodeId, bindingIndex as i32, replay.bindingCount)
+                if replay.nodeInputStates[nodeFlat] != joined:
+                    replay.nodeInputStates[nodeFlat] = joined
+                    changed = true
+                eventStart: i32 = replay.nodeEventStarts[nodeIndex]
+                eventEnd: i32 = replay.nodeEventEnds[nodeIndex]
+                if eventStart < 0:
+                    eventStart = 0
+                    eventEnd = 0
+                outputState: i32 = sourceCFGOwnershipReplayApplyNodeEvents(analysis, node.nodeId, bindingDeclNodeId, joined, eventStart, eventEnd)
+                if replay.nodeOutputStates[nodeFlat] != outputState:
+                    replay.nodeOutputStates[nodeFlat] = outputState
+                    changed = true
+                borrowJoined: i32 = SOURCE_CFG_BORROW_REPLAY_UNREACHED
+                if node.nodeId == cfg.entryNode:
+                    borrowSeedIndex: i32 = sourceCFGOwnershipReplaySeedIndex(&entryBorrowOwnerDeclNodeIds, bindingDeclNodeId)
+                    if borrowSeedIndex >= 0:
+                        borrowJoined = SOURCE_CFG_BORROW_REPLAY_CANDIDATE
+                    else:
+                        borrowJoined = SOURCE_CFG_BORROW_REPLAY_NONE_OBSERVED
+                incomingBorrowPosition: i32 = incomingStarts[nodeIndex]
+                while incomingBorrowPosition < incomingEnds[nodeIndex]:
+                    incomingBorrowEdgeIndex: usize = incomingEdgeIds[incomingBorrowPosition as usize] as usize
+                    borrowEdge: &SourceCFGEdge = &cfg.edges[incomingBorrowEdgeIndex]
+                    borrowEdgeFlat: usize = sourceCFGOwnershipReplayEdgeFlatIndex(borrowEdge.edgeId, bindingIndex as i32, replay.bindingCount)
+                    borrowJoined = sourceCFGOwnershipReplayJoinBorrowState(borrowJoined, replay.edgeBorrowOutputStates[borrowEdgeFlat])
+                    incomingBorrowPosition = incomingBorrowPosition + 1
+                if replay.nodeBorrowInputStates[nodeFlat] != borrowJoined:
+                    replay.nodeBorrowInputStates[nodeFlat] = borrowJoined
+                    changed = true
+                borrowOutputState: i32 = sourceCFGOwnershipReplayApplyBorrowEvents(analysis, node.nodeId, bindingDeclNodeId, borrowJoined, eventStart, eventEnd)
+                if replay.nodeBorrowOutputStates[nodeFlat] != borrowOutputState:
+                    replay.nodeBorrowOutputStates[nodeFlat] = borrowOutputState
+                    changed = true
+                outgoingPosition: i32 = outgoingStarts[nodeIndex]
+                while outgoingPosition < outgoingEnds[nodeIndex]:
+                    edgeIndex: usize = outgoingEdgeIds[outgoingPosition as usize] as usize
+                    edge: &SourceCFGEdge = &cfg.edges[edgeIndex]
+                    edgeState: i32 = outputState
+                    if edge.transferKind == SOURCE_CFG_TRANSFER_MOVE:
+                        # Generic edge moves do not identify a binding, so no binding-specific
+                        # transition can be justified from this interface alone.
+                        edgeState = SOURCE_CFG_REPLAY_UNKNOWN
+                    edgeIndexFlat: usize = sourceCFGOwnershipReplayEdgeFlatIndex(edge.edgeId, bindingIndex as i32, replay.bindingCount)
+                    if replay.edgeOutputStates[edgeIndexFlat] != edgeState:
+                        replay.edgeOutputStates[edgeIndexFlat] = edgeState
+                        changed = true
+                    edgeBorrowState: i32 = borrowOutputState
+                    if replay.edgeBorrowOutputStates[edgeIndexFlat] != edgeBorrowState:
+                        replay.edgeBorrowOutputStates[edgeIndexFlat] = edgeBorrowState
+                        changed = true
+                    outgoingPosition = outgoingPosition + 1
+        if !changed:
+            replay.converged = true
+            break
+    if !replay.converged:
+        return sourceCFGOwnershipReplayEmpty()
+    # Summaries are counted once from converged entry states, not during fixed-point iterations.
+    # Pass 94 avoids rescanning all prior events for every read. Events are required to be
+    # grouped by CFG node and retain source evaluation order, so a small per-node set suffices.
+    priorCandidateNodeId: i32 = -1
+    priorCandidateBindingIds: []i32 = []i32
+    for eventIndex in 0..analysis.events.len():
+        event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+        if event.cfgNodeId != priorCandidateNodeId:
+            priorCandidateNodeId = event.cfgNodeId
+            priorCandidateBindingIds = []i32
+        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE:
+            replay.candidateMoveCount = replay.candidateMoveCount + 1
+        elif event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+            replay.candidateReturnCount = replay.candidateReturnCount + 1
+        elif event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+            replay.candidateBorrowCount = replay.candidateBorrowCount + 1
+        if event.bindingResolved && event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_READ:
+            bindingIndex: i32 = sourceCFGOwnershipReplayFindBinding(&replay.bindingDeclNodeIds, event.bindingDeclNodeId)
+            if bindingIndex >= 0 && event.cfgNodeId >= 0 && (event.cfgNodeId as usize) < cfg.nodes.len():
+                flat: usize = sourceCFGOwnershipReplayFlatIndex(event.cfgNodeId, bindingIndex, replay.bindingCount)
+                inputState: i32 = replay.nodeInputStates[flat]
+                priorCandidateInNode: bool = sourceCFGOwnershipReplayFindBinding(&priorCandidateBindingIds, event.bindingDeclNodeId) >= 0
+                if inputState == SOURCE_CFG_REPLAY_MOVE_CANDIDATE || inputState == SOURCE_CFG_REPLAY_MAYBE_MOVED || priorCandidateInNode:
+                    replay.candidateReadAfterMoveCount = replay.candidateReadAfterMoveCount + 1
+        # Record a candidate only after processing this event, so earlier reads are not falsely
+        # classified as reads after a later transfer candidate in the same statement.
+        if event.bindingResolved && (event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE):
+            if sourceCFGOwnershipReplayFindBinding(&priorCandidateBindingIds, event.bindingDeclNodeId) < 0:
+                priorCandidateBindingIds.push(event.bindingDeclNodeId)
+    for nodeIndex in 0..cfg.nodes.len():
+        for bindingIndex in 0..replay.bindingDeclNodeIds.len():
+            flat: usize = sourceCFGOwnershipReplayFlatIndex(nodeIndex as i32, bindingIndex as i32, replay.bindingCount)
+            if replay.nodeInputStates[flat] == SOURCE_CFG_REPLAY_MAYBE_MOVED:
+                replay.joinedMaybeMovedCount = replay.joinedMaybeMovedCount + 1
+            elif replay.nodeInputStates[flat] == SOURCE_CFG_REPLAY_UNKNOWN:
+                replay.unknownStateCount = replay.unknownStateCount + 1
+            if replay.nodeBorrowInputStates[flat] == SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE:
+                replay.joinedMaybeBorrowedCount = replay.joinedMaybeBorrowedCount + 1
+            elif replay.nodeBorrowInputStates[flat] == SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+                replay.unknownBorrowStateCount = replay.unknownBorrowStateCount + 1
+            currentBorrowState: i32 = replay.nodeBorrowInputStates[flat]
+            eventStartForBinding: i32 = replay.nodeEventStarts[nodeIndex]
+            eventEndForBinding: i32 = replay.nodeEventEnds[nodeIndex]
+            if eventStartForBinding >= 0:
+                for eventIndex in eventStartForBinding..eventEndForBinding:
+                    event: &SourceCFGOwnershipEvent = &analysis.events[eventIndex]
+                    if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_CALL_EFFECT || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_UNKNOWN_EXPRESSION:
+                        currentBorrowState = SOURCE_CFG_BORROW_REPLAY_UNKNOWN
+                    elif event.bindingResolved && event.bindingDeclNodeId == replay.bindingDeclNodeIds[bindingIndex]:
+                        if event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_BORROW_CANDIDATE:
+                            if currentBorrowState == SOURCE_CFG_BORROW_REPLAY_NONE_OBSERVED || currentBorrowState == SOURCE_CFG_BORROW_REPLAY_UNREACHED:
+                                currentBorrowState = SOURCE_CFG_BORROW_REPLAY_CANDIDATE
+                        elif event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_MOVE_CANDIDATE || event.eventKind == SOURCE_CFG_OWNERSHIP_EVENT_RETURN_CANDIDATE:
+                            if currentBorrowState == SOURCE_CFG_BORROW_REPLAY_CANDIDATE || currentBorrowState == SOURCE_CFG_BORROW_REPLAY_MAYBE_CANDIDATE || currentBorrowState == SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+                                replay.candidateMoveWhileBorrowMayBeActiveCount = replay.candidateMoveWhileBorrowMayBeActiveCount + 1
+    replay.semanticDispositionProven = false
+    replay.borrowCandidateSemanticDispositionProven = false
+    replay.borrowCandidateReplayValidated = replay.converged && replay.mappingComplete && replay.nodeBorrowInputStates.len() == replay.nodeInputStates.len() && replay.nodeBorrowOutputStates.len() == replay.nodeOutputStates.len() && (replay.edgeBorrowOutputStates.len() as i32) == replay.edgeCount * replay.bindingCount && replay.entryBorrowSnapshotValidated && replay.entryBorrowSeedCount >= 0 && replay.entryBorrowMatchedCount >= 0 && replay.entryBorrowUnmatchedCount >= 0 && replay.entryBorrowMatchedCount + replay.entryBorrowUnmatchedCount == replay.entryBorrowSeedCount
+    replay.validated = replay.mappingComplete && replay.converged && replay.entrySnapshotValidated && replay.entrySnapshotSeedCount >= 0 && replay.entrySnapshotMatchedCount >= 0 && replay.entrySnapshotUnmatchedCount >= 0 && replay.entrySnapshotMatchedCount + replay.entrySnapshotUnmatchedCount == replay.entrySnapshotSeedCount && replay.bindingCount == replay.bindingDeclNodeIds.len() as i32 && replay.nodeEventStarts.len() == replay.nodeCount as usize && replay.nodeEventEnds.len() == replay.nodeCount as usize && replay.nodeInputStates.len() == replay.nodeOutputStates.len() && (replay.edgeOutputStates.len() as i32) == replay.edgeCount * replay.bindingCount && replay.borrowCandidateReplayValidated && !replay.borrowCandidateSemanticDispositionProven
+    return replay
+
+sourceCFGOwnershipReplayWellFormed(ps: &Parser, cfg: &SourceCFG, analysis: &SourceCFGOwnershipAnalysis, replay: &SourceCFGOwnershipReplay) bool:
+    if !cfg.validated || !analysis.validated || !replay.validated || !replay.mappingComplete || !replay.converged || !replay.entrySnapshotValidated || !replay.entryBorrowSnapshotValidated || !replay.borrowCandidateReplayValidated || replay.borrowCandidateSemanticDispositionProven || replay.entrySnapshotSeedCount < 0 || replay.entrySnapshotMatchedCount < 0 || replay.entrySnapshotUnmatchedCount < 0 || replay.entrySnapshotMatchedCount + replay.entrySnapshotUnmatchedCount != replay.entrySnapshotSeedCount || replay.entryBorrowSeedCount < 0 || replay.entryBorrowMatchedCount < 0 || replay.entryBorrowUnmatchedCount < 0 || replay.entryBorrowMatchedCount + replay.entryBorrowUnmatchedCount != replay.entryBorrowSeedCount || replay.semanticDispositionProven:
+        return false
+    if replay.nodeCount != cfg.nodes.len() as i32 || replay.edgeCount != cfg.edges.len() as i32 || replay.bindingCount != replay.bindingDeclNodeIds.len() as i32:
+        return false
+    if replay.nodeEventStarts.len() != replay.nodeCount as usize || replay.nodeEventEnds.len() != replay.nodeCount as usize || (replay.nodeInputStates.len() as i32) != replay.nodeCount * replay.bindingCount || replay.nodeOutputStates.len() != replay.nodeInputStates.len() || (replay.edgeOutputStates.len() as i32) != replay.edgeCount * replay.bindingCount || replay.nodeBorrowInputStates.len() != replay.nodeInputStates.len() || replay.nodeBorrowOutputStates.len() != replay.nodeOutputStates.len() || (replay.edgeBorrowOutputStates.len() as i32) != replay.edgeCount * replay.bindingCount:
+        return false
+    for i in 0..replay.nodeCount:
+        if replay.nodeEventStarts[i as usize] < -1 || replay.nodeEventEnds[i as usize] < -1 || (replay.nodeEventStarts[i as usize] >= 0 && replay.nodeEventEnds[i as usize] < replay.nodeEventStarts[i as usize]):
+            return false
+    for i in 0..replay.bindingDeclNodeIds.len():
+        if replay.bindingDeclNodeIds[i] < 0 || (replay.bindingDeclNodeIds[i] as usize) >= ps.nodes.len():
+            return false
+    for i in 0..replay.nodeInputStates.len():
+        if replay.nodeInputStates[i] < SOURCE_CFG_REPLAY_UNREACHED || replay.nodeInputStates[i] > SOURCE_CFG_REPLAY_UNKNOWN || replay.nodeOutputStates[i] < SOURCE_CFG_REPLAY_UNREACHED || replay.nodeOutputStates[i] > SOURCE_CFG_REPLAY_UNKNOWN:
+            return false
+    for i in 0..replay.edgeOutputStates.len():
+        if replay.edgeOutputStates[i] < SOURCE_CFG_REPLAY_UNREACHED || replay.edgeOutputStates[i] > SOURCE_CFG_REPLAY_UNKNOWN:
+            return false
+    for i in 0..replay.nodeBorrowInputStates.len():
+        if replay.nodeBorrowInputStates[i] < SOURCE_CFG_BORROW_REPLAY_UNREACHED || replay.nodeBorrowInputStates[i] > SOURCE_CFG_BORROW_REPLAY_UNKNOWN || replay.nodeBorrowOutputStates[i] < SOURCE_CFG_BORROW_REPLAY_UNREACHED || replay.nodeBorrowOutputStates[i] > SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+            return false
+    for i in 0..replay.edgeBorrowOutputStates.len():
+        if replay.edgeBorrowOutputStates[i] < SOURCE_CFG_BORROW_REPLAY_UNREACHED || replay.edgeBorrowOutputStates[i] > SOURCE_CFG_BORROW_REPLAY_UNKNOWN:
+            return false
+    return true

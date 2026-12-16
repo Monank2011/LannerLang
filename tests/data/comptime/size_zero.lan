@@ -1,0 +1,2 @@
+comptime Z = 0
+Bad[a: [Z]u8]

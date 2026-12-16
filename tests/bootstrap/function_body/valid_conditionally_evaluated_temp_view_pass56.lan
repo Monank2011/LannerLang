@@ -1,0 +1,9 @@
+probe(view: View[i32]) bool:
+    return view.len() > 0
+main() i32:
+    values: [3]i32 = [1, 2, 3]
+    count: i32 = 0
+    while count < 2 && (count == 0 || probe(values[:])):
+        values[0] = count + 1
+        count = count + 1
+    return count

@@ -1,0 +1,1 @@
+static mut A: Atomic[f64] = 0

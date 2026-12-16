@@ -1,0 +1,3 @@
+main() i32:
+    writeStdout(42)
+    return 0

@@ -1,0 +1,447 @@
+# AST dumper for the Lanner-written parser. Output must be byte-identical to
+# `lanner FILE --dump-ast` (the C++ reference). Input path: LANNER_SELFHOST_INPUT.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+
+indent(depth: i32):
+    for k in 0..(depth * 2):
+        writeByteRaw(32)
+
+writePos(line: i32, col: i32):
+    writeRaw(" ")
+    writeIntRaw(line as i64)
+    writeRaw(":")
+    writeIntRaw(col as i64)
+
+# ` label="text"` only when the string exists and is non-empty (matches the C++ dumper).
+writeAttr(ps: &mut Parser, label: string, sid: i32):
+    if sid < 0:
+        return
+    size: usize = ps.strLen[sid as usize]
+    if size == 0:
+        return
+    writeRaw(" ")
+    writeRaw(label)
+    writeRaw("=\"")
+    writeEscapedRange(ps, ps.strOff[sid as usize], size)
+    writeRaw("\"")
+
+writeQuoted(ps: &mut Parser, sid: i32):
+    writeRaw("\"")
+    if sid >= 0:
+        writeEscapedRange(ps, ps.strOff[sid as usize], ps.strLen[sid as usize])
+    writeRaw("\"")
+
+writeFlag(label: string, v: bool):
+    writeRaw(" ")
+    writeRaw(label)
+    if v:
+        writeRaw("=1")
+    else:
+        writeRaw("=0")
+
+lineHead(depth: i32, role: string, label: string):
+    indent(depth)
+    writeRaw(role)
+    writeRaw(label)
+
+nullLine(depth: i32, role: string):
+    indent(depth)
+    writeRaw(role)
+    writeRaw("null\n")
+
+exprKindName(k: i32) string:
+    if k == NK_IntLit:
+        return "IntLit"
+    if k == NK_FloatLit:
+        return "FloatLit"
+    if k == NK_StringLit:
+        return "StringLit"
+    if k == NK_BoolLit:
+        return "BoolLit"
+    if k == NK_Identifier:
+        return "Identifier"
+    if k == NK_BinaryOp:
+        return "BinaryOp"
+    if k == NK_UnaryOp:
+        return "UnaryOp"
+    if k == NK_Call:
+        return "Call"
+    if k == NK_FieldAccess:
+        return "FieldAccess"
+    if k == NK_StructLit:
+        return "StructLit"
+    if k == NK_ArrayLit:
+        return "ArrayLit"
+    if k == NK_ArenaAlloc:
+        return "ArenaAlloc"
+    if k == NK_NoneLit:
+        return "NoneLit"
+    if k == NK_OkLit:
+        return "OkLit"
+    if k == NK_ErrLit:
+        return "ErrLit"
+    if k == NK_IsMatch:
+        return "IsMatch"
+    if k == NK_Cast:
+        return "Cast"
+    if k == NK_Index:
+        return "Index"
+    if k == NK_Slice:
+        return "Slice"
+    return "?"
+
+stmtKindName(k: i32) string:
+    if k == NK_ExprStmt:
+        return "ExprStmt"
+    if k == NK_Assign:
+        return "Assign"
+    if k == NK_ConstAssign:
+        return "ConstAssign"
+    if k == NK_Return:
+        return "Return"
+    if k == NK_Continue:
+        return "Continue"
+    if k == NK_Break:
+        return "Break"
+    if k == NK_If:
+        return "If"
+    if k == NK_While:
+        return "While"
+    if k == NK_For:
+        return "For"
+    if k == NK_Guard:
+        return "Guard"
+    if k == NK_ComptimeDecl:
+        return "ComptimeDecl"
+    if k == NK_UnsafeBlock:
+        return "UnsafeBlock"
+    return "?"
+
+dumpType(ps: &mut Parser, id: i32, depth: i32, role: string):
+    if id < 0:
+        nullLine(depth, role)
+        return
+    n: usize = id as usize
+    lineHead(depth, role, "Type")
+    writePos(ps.nodes[n].line, ps.nodes[n].col)
+    writeRaw(" name=")
+    writeQuoted(ps, ps.nodes[n].s0)
+    flags: i32 = ps.nodes[n].flags
+    writeFlag("arr", (flags & 1) != 0)
+    writeRaw(" fixed=")
+    if (flags & 64) != 0:
+        writeU64(ps.nodes[n].num as u64)
+    else:
+        writeRaw("-")
+    writeFlag("opt", (flags & 2) != 0)
+    writeFlag("ref", (flags & 4) != 0)
+    writeFlag("mut", (flags & 8) != 0)
+    writeFlag("raw", (flags & 16) != 0)
+    writeFlag("unsafefn", (flags & 32) != 0)
+    writeByteRaw(10)
+    if ps.nodes[n].a >= 0:
+        dumpExpr(ps, ps.nodes[n].a, depth + 1, "size: ")
+    cur: i32 = ps.nodes[n].b
+    while cur >= 0:
+        dumpType(ps, cur, depth + 1, "generic: ")
+        cur = ps.nodes[cur as usize].next
+
+dumpExpr(ps: &mut Parser, id: i32, depth: i32, role: string):
+    if id < 0 || ps.nodes[id as usize].kind == NK_Null:
+        nullLine(depth, role)
+        return
+    n: usize = id as usize
+    lineHead(depth, role, "Expr.")
+    writeRaw(exprKindName(ps.nodes[n].kind))
+    writePos(ps.nodes[n].line, ps.nodes[n].col)
+    writeAttr(ps, "str", ps.nodes[n].s0)
+    writeAttr(ps, "op", ps.nodes[n].s1)
+    writeAttr(ps, "field", ps.nodes[n].s2)
+    writeAttr(ps, "elem", ps.nodes[n].s3)
+    writeAttr(ps, "struct", ps.nodes[n].s4)
+    writeAttr(ps, "match", ps.nodes[n].s5)
+    writeAttr(ps, "bind", ps.nodes[n].s6)
+    writeByteRaw(10)
+    if ps.nodes[n].a >= 0:
+        dumpType(ps, ps.nodes[n].a, depth + 1, "cast: ")
+    if ps.nodes[n].b >= 0:
+        dumpExpr(ps, ps.nodes[n].b, depth + 1, "left: ")
+    if ps.nodes[n].c >= 0:
+        dumpExpr(ps, ps.nodes[n].c, depth + 1, "right: ")
+    if ps.nodes[n].d >= 0:
+        dumpExpr(ps, ps.nodes[n].d, depth + 1, "callee: ")
+    cur: i32 = ps.nodes[n].e
+    while cur >= 0:
+        dumpExpr(ps, cur, depth + 1, "arg: ")
+        cur = ps.nodes[cur as usize].next
+    if ps.nodes[n].f >= 0:
+        dumpExpr(ps, ps.nodes[n].f, depth + 1, "target: ")
+    fcur: i32 = ps.nodes[n].g
+    while fcur >= 0:
+        indent(depth + 1)
+        writeRaw("field name=")
+        writeQuoted(ps, ps.nodes[fcur as usize].s0)
+        writeByteRaw(10)
+        dumpExpr(ps, ps.nodes[fcur as usize].a, depth + 2, "value: ")
+        fcur = ps.nodes[fcur as usize].next
+    if ps.nodes[n].h >= 0:
+        dumpExpr(ps, ps.nodes[n].h, depth + 1, "value: ")
+    if ps.nodes[n].i >= 0:
+        dumpExpr(ps, ps.nodes[n].i, depth + 1, "arena: ")
+
+dumpStmtList(ps: &mut Parser, first: i32, depth: i32, role: string):
+    cur: i32 = first
+    while cur >= 0:
+        dumpStmt(ps, cur, depth, role)
+        cur = ps.nodes[cur as usize].next
+
+dumpStmt(ps: &mut Parser, id: i32, depth: i32, role: string):
+    if id < 0:
+        nullLine(depth, role)
+        return
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    lineHead(depth, role, "Stmt.")
+    writeRaw(stmtKindName(kind))
+    writePos(ps.nodes[n].line, ps.nodes[n].col)
+    if kind == NK_Assign || kind == NK_ConstAssign:
+        writeAttr(ps, "target", ps.nodes[n].s0)
+    elif kind == NK_For:
+        writeAttr(ps, "loop", ps.nodes[n].s0)
+    elif kind == NK_ComptimeDecl:
+        writeAttr(ps, "comptime", ps.nodes[n].s0)
+    if kind == NK_For && (ps.nodes[n].flags & 1) != 0:
+        writeRaw(" inclusive=1")
+    if kind == NK_Guard && (ps.nodes[n].flags & 2) != 0:
+        writeRaw(" takesPayload=1")
+    writeByteRaw(10)
+    if ps.nodes[n].a >= 0:
+        dumpExpr(ps, ps.nodes[n].a, depth + 1, "expr: ")
+    if ps.nodes[n].b >= 0:
+        dumpType(ps, ps.nodes[n].b, depth + 1, "declared: ")
+    if ps.nodes[n].c >= 0:
+        dumpExpr(ps, ps.nodes[n].c, depth + 1, "assign: ")
+    if ps.nodes[n].d >= 0:
+        dumpExpr(ps, ps.nodes[n].d, depth + 1, "iterable: ")
+    if ps.nodes[n].e >= 0:
+        dumpExpr(ps, ps.nodes[n].e, depth + 1, "rangeEnd: ")
+    dumpStmtList(ps, ps.nodes[n].f, depth + 1, "body: ")
+    dumpStmtList(ps, ps.nodes[n].g, depth + 1, "else: ")
+    if ps.nodes[n].h >= 0:
+        dumpExpr(ps, ps.nodes[n].h, depth + 1, "guard: ")
+    if ps.nodes[n].i >= 0:
+        dumpStmt(ps, ps.nodes[n].i, depth + 1, "guardBody: ")
+    if ps.nodes[n].j >= 0:
+        dumpExpr(ps, ps.nodes[n].j, depth + 1, "comptimeValue: ")
+
+# ---- dump node budget: mirror of the C++ Dumper's shared 8192-node budget -------------------------
+# The reference dumper decrements one shared budget per expression and statement node and
+# throws when it runs out, so no output is produced for oversized trees. The walk below
+# counts nodes in the same traversal order before any output is written; if the budget
+# would trip, only the reference's ERROR line is printed. Types cost nothing, but a fixed
+# array size expression inside a type does (it goes through the expression dumper).
+comptime DUMP_NODE_BUDGET = 8192
+
+dumpCountType(ps: &mut Parser, id: i32):
+    if id < 0 || ps.dumpTripKind != 0:
+        return
+    if ps.nodes[id as usize].a >= 0:
+        dumpCountExpr(ps, ps.nodes[id as usize].a)
+    cur: i32 = ps.nodes[id as usize].b
+    while cur >= 0 && ps.dumpTripKind == 0:
+        dumpCountType(ps, cur)
+        cur = ps.nodes[cur as usize].next
+
+dumpCountExpr(ps: &mut Parser, id: i32):
+    if id < 0 || ps.dumpTripKind != 0:
+        return
+    if ps.nodes[id as usize].kind == NK_Null:
+        return
+    ps.dumpBudgetLeft = ps.dumpBudgetLeft - 1
+    if ps.dumpBudgetLeft < 0:
+        ps.dumpTripKind = 1
+        return
+    n: usize = id as usize
+    dumpCountType(ps, ps.nodes[n].a)
+    dumpCountExpr(ps, ps.nodes[n].b)
+    dumpCountExpr(ps, ps.nodes[n].c)
+    dumpCountExpr(ps, ps.nodes[n].d)
+    cur: i32 = ps.nodes[n].e
+    while cur >= 0 && ps.dumpTripKind == 0:
+        dumpCountExpr(ps, cur)
+        cur = ps.nodes[cur as usize].next
+    dumpCountExpr(ps, ps.nodes[n].f)
+    fcur: i32 = ps.nodes[n].g
+    while fcur >= 0 && ps.dumpTripKind == 0:
+        dumpCountExpr(ps, ps.nodes[fcur as usize].a)
+        fcur = ps.nodes[fcur as usize].next
+    dumpCountExpr(ps, ps.nodes[n].h)
+    dumpCountExpr(ps, ps.nodes[n].i)
+
+dumpCountStmt(ps: &mut Parser, id: i32):
+    if id < 0 || ps.dumpTripKind != 0:
+        return
+    ps.dumpBudgetLeft = ps.dumpBudgetLeft - 1
+    if ps.dumpBudgetLeft < 0:
+        ps.dumpTripKind = 2
+        return
+    n: usize = id as usize
+    dumpCountExpr(ps, ps.nodes[n].a)
+    dumpCountType(ps, ps.nodes[n].b)
+    dumpCountExpr(ps, ps.nodes[n].c)
+    dumpCountExpr(ps, ps.nodes[n].d)
+    dumpCountExpr(ps, ps.nodes[n].e)
+    cur: i32 = ps.nodes[n].f
+    while cur >= 0 && ps.dumpTripKind == 0:
+        dumpCountStmt(ps, cur)
+        cur = ps.nodes[cur as usize].next
+    curElse: i32 = ps.nodes[n].g
+    while curElse >= 0 && ps.dumpTripKind == 0:
+        dumpCountStmt(ps, curElse)
+        curElse = ps.nodes[curElse as usize].next
+    dumpCountExpr(ps, ps.nodes[n].h)
+    dumpCountStmt(ps, ps.nodes[n].i)
+    dumpCountExpr(ps, ps.nodes[n].j)
+
+dumpCountDecl(ps: &mut Parser, id: i32):
+    if ps.dumpTripKind != 0:
+        return
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    if kind == NK_DeclFunction:
+        pcur: i32 = ps.nodes[n].b
+        while pcur >= 0 && ps.dumpTripKind == 0:
+            dumpCountType(ps, ps.nodes[pcur as usize].a)
+            pcur = ps.nodes[pcur as usize].next
+        dumpCountType(ps, ps.nodes[n].a)
+        bodyCur: i32 = ps.nodes[n].f
+        while bodyCur >= 0 && ps.dumpTripKind == 0:
+            dumpCountStmt(ps, bodyCur)
+            bodyCur = ps.nodes[bodyCur as usize].next
+    elif kind == NK_DeclStruct:
+        fcur: i32 = ps.nodes[n].b
+        while fcur >= 0 && ps.dumpTripKind == 0:
+            dumpCountType(ps, ps.nodes[fcur as usize].a)
+            fcur = ps.nodes[fcur as usize].next
+    elif kind == NK_DeclComptime:
+        dumpCountStmt(ps, ps.nodes[n].a)
+    elif kind == NK_DeclStatic:
+        dumpCountType(ps, ps.nodes[n].a)
+        dumpCountExpr(ps, ps.nodes[n].c)
+
+dumpDecl(ps: &mut Parser, id: i32, depth: i32):
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    flags: i32 = ps.nodes[n].flags
+    if kind == NK_DeclFunction:
+        lineHead(depth, "", "Decl.Function")
+        writePos(ps.nodes[n].line, ps.nodes[n].col)
+        writeRaw(" name=")
+        writeQuoted(ps, ps.nodes[n].s0)
+        writeFlag("extern", (flags & 1) != 0)
+        writeFlag("unsafe", (flags & 2) != 0)
+        writeByteRaw(10)
+        pcur: i32 = ps.nodes[n].b
+        while pcur >= 0:
+            indent(depth + 1)
+            writeRaw("Param name=")
+            writeQuoted(ps, ps.nodes[pcur as usize].s0)
+            writeByteRaw(10)
+            dumpType(ps, ps.nodes[pcur as usize].a, depth + 2, "type: ")
+            pcur = ps.nodes[pcur as usize].next
+        dumpType(ps, ps.nodes[n].a, depth + 1, "return: ")
+        dumpStmtList(ps, ps.nodes[n].f, depth + 1, "body: ")
+    elif kind == NK_DeclStruct:
+        lineHead(depth, "", "Decl.Struct")
+        writePos(ps.nodes[n].line, ps.nodes[n].col)
+        writeRaw(" name=")
+        writeQuoted(ps, ps.nodes[n].s0)
+        writeFlag("packed", (flags & 1) != 0)
+        writeByteRaw(10)
+        fcur: i32 = ps.nodes[n].b
+        while fcur >= 0:
+            indent(depth + 1)
+            writeRaw("Field name=")
+            writeQuoted(ps, ps.nodes[fcur as usize].s0)
+            writeByteRaw(10)
+            dumpType(ps, ps.nodes[fcur as usize].a, depth + 2, "type: ")
+            fcur = ps.nodes[fcur as usize].next
+    elif kind == NK_DeclEnum:
+        lineHead(depth, "", "Decl.Enum")
+        writePos(ps.nodes[n].line, ps.nodes[n].col)
+        writeRaw(" name=")
+        writeQuoted(ps, ps.nodes[n].s0)
+        writeByteRaw(10)
+        vcur: i32 = ps.nodes[n].b
+        while vcur >= 0:
+            indent(depth + 1)
+            writeRaw("Variant name=")
+            writeQuoted(ps, ps.nodes[vcur as usize].s0)
+            writeRaw(" value=")
+            writeIntRaw(ps.nodes[vcur as usize].num)
+            writeByteRaw(10)
+            vcur = ps.nodes[vcur as usize].next
+    elif kind == NK_DeclComptime:
+        lineHead(depth, "", "Decl.Comptime\n")
+        dumpStmt(ps, ps.nodes[n].a, depth + 1, "stmt: ")
+    elif kind == NK_DeclStatic:
+        lineHead(depth, "", "Decl.Static")
+        writePos(ps.nodes[n].line, ps.nodes[n].col)
+        writeRaw(" name=")
+        writeQuoted(ps, ps.nodes[n].s0)
+        writeFlag("mutable", (flags & 1) != 0)
+        writeRaw(" align=")
+        writeIntRaw(ps.nodes[n].num)
+        writeAttr(ps, "section", ps.nodes[n].s1)
+        writeFlag("threadlocal", (flags & 2) != 0)
+        writeFlag("extern", (flags & 4) != 0)
+        writeByteRaw(10)
+        dumpType(ps, ps.nodes[n].a, depth + 1, "type: ")
+        if ps.nodes[n].c >= 0:
+            dumpExpr(ps, ps.nodes[n].c, depth + 1, "value: ")
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    # The reference dumper builds its whole output before printing and throws past 8192
+    # expression/statement nodes; reproduce that contract with a counting pre-walk so an
+    # oversized tree prints only the ERROR line, never a partial dump. The core also runs
+    # this worker as its parse gate inside --check, where the reference does NOT dump and
+    # therefore has no such limit; the driver marks real dump-ast mode with
+    # LANNER_SELFHOST_AST_DUMP=1 so the budget applies exactly there.
+    budgetMode: string = getEnv("LANNER_SELFHOST_AST_DUMP")
+    if stringLen(budgetMode) != 1 || budgetMode[0] != 49:
+        # Parse-gate mode (the native core's --check parse helper): validate silently.
+        # The AST dump stays behind the real dump-ast flag so semantic errors are not
+        # preceded by a full dump of the program.
+        return 0
+    ps.dumpBudgetLeft = DUMP_NODE_BUDGET
+    ps.dumpTripKind = 0
+    cur0: i32 = ps.nodes[ps.root as usize].b
+    while cur0 >= 0 && ps.dumpTripKind == 0:
+        dumpCountDecl(&mut ps, cur0)
+        cur0 = ps.nodes[cur0 as usize].next
+    if ps.dumpTripKind == 1:
+        writeRaw("ERROR AST dump: expression nesting is too deep\n")
+        return 1
+    if ps.dumpTripKind == 2:
+        writeRaw("ERROR AST dump: statement nesting is too deep\n")
+        return 1
+    writeRaw("Program\n")
+    cur: i32 = ps.nodes[ps.root as usize].b
+    while cur >= 0:
+        dumpDecl(&mut ps, cur, 1)
+        cur = ps.nodes[cur as usize].next
+    return 0

@@ -1,0 +1,2 @@
+static mut A: Atomic[u32] = 0
+static mut B: Atomic[usize] = 0

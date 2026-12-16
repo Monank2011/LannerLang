@@ -1,0 +1,13 @@
+consume(values: []i32) bool:
+    return true
+
+main() i32:
+    values = [6, 16]
+    gate: bool = false
+    i: i32 = 0
+    while i < 3 && (true || (gate && consume(values))):
+        i += 1
+        if i < 2:
+            continue
+        break
+    return values[0] + values[1]

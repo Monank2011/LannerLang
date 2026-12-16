@@ -1,0 +1,12 @@
+sum(limit: i32) i32:
+    total: i32 = 0
+    for i in 0..limit:
+        if i == 3:
+            continue
+        total = total + i
+    for j in 0..=2:
+        total = total + j
+    return total
+
+main() i32:
+    return sum(5)

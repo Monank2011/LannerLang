@@ -1,0 +1,31 @@
+Pair[x: i32, y: i32]
+TextBox[text: string, valid: bool]
+
+identity(p: Pair) Pair:
+    return p
+
+make(a: i32, b: i32) Pair:
+    return Pair[x: a, y: b]
+
+arrayIdentity(values: [3]i32) [3]i32:
+    return values
+
+boxIdentity(box: TextBox) TextBox:
+    return box
+
+stringSelfEqual(value: string) bool:
+    return value == value
+
+main() i32:
+    pair: Pair = make(10, 20)
+    pair.x = pair.x + 2
+    arr: [3]i32 = [5, 6, 7]
+    arr[1] = pair.y
+    returned: [3]i32 = arrayIdentity(arr)
+    box: TextBox = boxIdentity(TextBox[valid: true, text: "aggregate string"])
+    flags: [2]bool = [false, true]
+    if box.valid:
+        if flags[1]:
+            if stringSelfEqual(box.text):
+                return identity(pair).x + returned[1]
+    return -1

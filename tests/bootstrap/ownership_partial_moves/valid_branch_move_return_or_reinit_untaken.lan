@@ -1,0 +1,13 @@
+Blob[data: []i32, marker: i32]
+
+consume(values: []i32) void:
+    return
+
+main() i32:
+    blob = Blob[data: [4, 5], marker: 8]
+    if blob.marker == 9:
+        consume(blob.data)
+        return 13
+    else:
+        blob.data = [6, 7]
+    return blob.marker

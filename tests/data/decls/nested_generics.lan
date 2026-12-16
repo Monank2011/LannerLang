@@ -1,0 +1,1 @@
+S[a: Result[View[i32], Result[i32, string]], b: Atomic[u8]?, c: &mut []i32, d: *mut u8]

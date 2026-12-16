@@ -1,0 +1,9 @@
+forward_guarded_view(flag: bool, values: View[i32]) View[i32]:
+    flag -> return values
+    return values
+
+main() i32:
+    data: [2]i32 = [8, 9]
+    view: View[i32] = data[:]
+    forwarded: View[i32] = forward_guarded_view(true, view)
+    return forwarded[1] - 9

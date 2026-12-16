@@ -1,0 +1,7 @@
+Pair[left: i32, right: i32]
+
+main() i32:
+    pair = Pair[left: 18, right: 24]
+    pair.left = pair.right
+    pair.right = 5
+    return pair.left + pair.right

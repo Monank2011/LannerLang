@@ -1,81 +1,43 @@
-# LANNER self-hosting bootstrap
+# LannerLang 4.0.0 bootstrap status
 
-LANNER now has a reproducible staged bootstrap. The C++ compiler is stage 0. `selfhost/compiler.lan` is a Lanner-written bootstrap compiler containing the frontend bridge, semantic analysis, compact HIR lowering, a safe control-flow optimizer, and a C++17 code-generation backend.
+## Supported bootstrap paths
 
-## Legacy C++ bootstrap reference
+Lanner has a Lanner-written compiler subset that can recursively rebuild itself from a trusted native stage-0 seed. The supported seed-based command is:
 
-The older C++17-emitting bootstrap remains available through `tools/verify_selfhost_bootstrap.sh` as a compatibility/reference path. It is not the authoritative bootstrap backend.
+```sh
+./bootstrap.sh
+```
 
-## Native LLVM Stage 0 -> Stage 1
+The bootstrap kit includes `.bootstrap/lanner-native-core`. Clang/LLVM is used to assemble Lanner-generated LLVM; this is an external toolchain dependency, not a C++ implementation of the compiler.
 
-Build the reference compiler:
+The native bootstrap verifies that stage-2 and stage-3 LLVM output is byte-identical, audits the generated native core for detected C++ runtime dependencies, runs native toolchain checks, and executes the supported example corpus.
+
+For the C++ production compiler, configure and run its regression suite with:
 
 ```sh
 cmake -S . -B build -DLANNER_BUILD_TESTS=ON
 cmake --build build -j2
+ctest --test-dir build --output-on-failure
 ```
 
-Build the Lanner-written compiler with the production native backend:
+## Current ownership boundary
+
+The optional C++ HIR/SSA backend and its generated-C++ stage bridge have been removed. The production compiler still uses C++ for the authoritative lexer/parser, full typechecker and ownership rules, comptime evaluator, production LLVM code generator, diagnostics, driver, and mobile/game project generation. These components are not replaced merely because the bounded Lanner compiler reaches a recursive fixed point.
+
+The Lanner-written frontend modules under `selfhost/frontend/` have differential gates against the production frontend. The current function-body checker covers a bounded subset and does not provide full flow-sensitive ownership/borrow analysis or full production diagnostics. The native launcher can turn emitted LLVM into objects, assembly, executables, and run programs, but it explicitly rejects unsupported project-generator modes.
+
+## Verification entry points
 
 ```sh
-./build/lanner selfhost/compiler.lan --backend=llvm -o build/stage1-native-llvm
+tools/verify_selfhost.sh
+tools/verify_selfhost_native_llvm.sh
+tools/verify_selfhost_native_cli.sh
+tools/verify_selfhost_typed_frontend.sh
+tools/verify_native_selfhost.sh
+tools/verify_bootstrap_release.sh
+tools/verify_legacy_hir_retired.sh
 ```
 
-The resulting executable reads `LANNER_SELFHOST_INPUT` and emits native LLVM for the supported bootstrap subset. `tools/verify_selfhost_native_llvm.sh` uses this path recursively.
+## Release criterion
 
-## Native Stage 1 -> Stage 2 -> Stage 3
-
-## Native recursive fixed point
-
-`tools/verify_selfhost_native_llvm.sh` is the authoritative bootstrap verifier. It builds stage 1 with the production `--backend=llvm`, then has the native Lanner-written compiler emit LLVM for `selfhost/compiler.lan` again to produce stage 2, and repeats once more for stage 3. The verifier requires stage-2/stage-3 LLVM and representative probe artifacts to be byte-identical and executes probes from all native stages.
-
-The legacy C++17 bootstrap remains available as an explicit compatibility/reference path through `tools/verify_selfhost_bootstrap.sh`; that script creates or uses a dedicated `build-legacy` configuration with `LANNER_ENABLE_LEGACY_HIR=ON`.
-
-For the legacy C++ compatibility path, run:
-
-```sh
-./tools/verify_selfhost_bootstrap.sh
-```
-
-The harness performs:
-
-```text
-stage 0 lanner
-    -> selfhost/compiler.lan
-    -> stage 1 compiler
-    -> selfhost/compiler.lan
-    -> stage 2 compiler
-    -> selfhost/compiler.lan
-    -> stage 3 compiler
-```
-
-It requires stage-2 and stage-3 compiler source artifacts to be byte-identical, then checks generated probe artifacts and runtime behavior. It also compares representative behavior against binaries produced directly by the stage-0 C++ compiler and checks that a deliberate local-borrow escape is rejected.
-
-## Native LLVM self-hosting track
-
-The Lanner-written compiler uses its native LLVM backend by default:
-
-```sh
-LANNER_SELFHOST_INPUT=examples/selfhost_native_llvm_replacement.lan \
-build/stage1-native-llvm > build/selfhost-native-llvm.ll
-clang -c build/selfhost-native-llvm.ll -o build/selfhost-native-llvm.o
-clang build/selfhost-native-llvm.o -o build/selfhost-native-llvm
-```
-
-This replacement layer currently targets integer/bool scalar functions, direct calls, explicit integer/bool casts, assignment, `if`, and `while`. It derives blocks from source-order subtree boundaries and gives each generated SSA value and CFG label a per-function numeric identity. Native `getEnv()` normalizes an absent environment variable to a non-null empty string, and `tools/verify_selfhost_native_llvm.sh` includes a regression probe for that behavior. The existing replacement probe runs this path through stage 1, validates the generated LLVM with Clang, and executes the result.
-
-The native path is now the authoritative self-hosting backend for the implemented surface; the remaining work is extending typed semantic/HIR/backend coverage to the rest of the language.
-
-## Self-hosted phases
-
-**Semantic analysis** validates structural syntax and a bootstrap type/ownership subset. Composite types include arrays, references, `Result`, optionals, and user-declared aggregate names. Returning a borrow tied to a local is rejected.
-
-**HIR lowering** records one compact record per source line. Each record contains the HIR kind, source span, indentation level, liveness, and a semantic type-class tag. The representation is deliberately compact and easy for Lanner itself to manipulate.
-
-**Optimization** currently performs safe unreachable-tail elimination. Structural headers are preserved so indentation remains authoritative. This is a bootstrap optimization pass, not yet the full production optimizer.
-
-**Backend** now has a production native LLVM path and an explicitly retained legacy C++17 bootstrap reference. The native self-host verifier builds stage 1 with `--backend=llvm`, then recursively rebuilds stage 2 and stage 3 through Lanner-written native LLVM emission.
-
-## Boundary
-
-The supported compiler subset now has an authoritative recursive native LLVM bootstrap. Feature parity outside that subset, including the production typed AST/HIR architecture and broader language surface, remains an explicit future expansion rather than being silently claimed as complete.
+Full C++ removal is not complete until the authoritative Lanner-written compiler implements the entire supported production language/toolchain surface, differential acceptance/diagnostic/runtime tests pass, and a clean production release build no longer compiles or links the C++ compiler implementation. External Clang/LLVM and the separately hosted runtime can remain dependencies. The repository must not delete still-authoritative C++ code before those replacements exist.

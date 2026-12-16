@@ -1,0 +1,4 @@
+main() i32:
+    value: i32 = 1
+    value = "wrong"
+    return value

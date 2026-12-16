@@ -1,0 +1,3 @@
+unsafe nope(p: *mut i32) i32:
+    return 0
+S[cb: unsafe fn(*mut i32)i32, r: &mut i32, q: *mut i32, e: Result[*i32, string]]

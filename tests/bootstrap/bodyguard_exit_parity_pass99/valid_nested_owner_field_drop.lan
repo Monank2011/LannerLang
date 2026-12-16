@@ -1,0 +1,26 @@
+# Pass 99: three separately owned arrays at different recursive field depths are all released
+# when a consuming guard returns any scalar leaf. The test deliberately distinguishes one
+# top-level owner-drop obligation from three underlying allocator frees.
+Leaf99[items: []i32, marker: i32]
+Branch99[leaf: Leaf99, tail: []i32]
+Root99[branch: Branch99, extra: []i32, marker: i32]
+
+dropNestedOwner99() i32:
+    outerChoice: string = getEnv("LANNER_PASS99_OUTER")
+    innerChoice: string = getEnv("LANNER_PASS99_INNER")
+    useOuter: bool = outerChoice.len() > 0
+    useInner: bool = innerChoice.len() > 0
+    result: Result[Root99, i32] = Ok(Root99[branch: Branch99[leaf: Leaf99[items: [1, 2, 3], marker: 9], tail: [4, 5, 6]], extra: [7, 8, 9], marker: 10])
+    take result is Ok(root) -> if useOuter:
+        if useInner:
+            return root.marker
+        else:
+            return root.marker + 1
+    else:
+        return root.marker + 2
+    return 17
+
+main() i32:
+    selected: i32 = dropNestedOwner99()
+    printInt(selected as i64)
+    return 0

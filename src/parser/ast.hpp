@@ -4,9 +4,26 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 #include "../memory/memory_model.hpp"
 
 struct Expr;
+
+struct NestedOriginProjection {
+    // Relative named-field path inside an aggregate. An empty path means the
+    // origin is known to occur somewhere inside this value, but its exact field
+    // is opaque (for example, the payload of a Result with unknown tag).
+    std::string place;
+    lanner::memory::StorageOrigin origin;
+    // `direct` means the origin describes this place's own backing storage
+    // (reference, view, or arena-backed array); false means it is nested inside
+    // the place and must conservatively survive further projections.
+    bool direct = false;
+    // Shared/exclusive permission carried by a direct reference/View origin.
+    // Opaque aggregate origins remain conservatively exclusive when reconstructed
+    // by a consumer that cannot recover the field's declared type.
+    bool exclusive = false;
+};
 
 struct TypeNode {
     ~TypeNode();
@@ -23,6 +40,11 @@ struct TypeNode {
     bool isMutable = false;               // true for exclusive &mut T
     bool isRawPointer = false;             // unsafe raw pointer *T / *mut T
     bool isUnsafeFunction = false;         // unsafe fn(...) function-pointer type
+    // True only for the synthesized type of an untyped integer/float literal (or a
+    // comptime value used like one). Only these may contextually adopt another
+    // primitive numeric type; a declared i32/f64 stays a real i32/f64 and never
+    // silently converts into a different integer/float type.
+    bool isUntypedLiteral = false;
     // Function pointer type: name == "fn", generics = parameter types followed by return type.
     std::vector<std::unique_ptr<TypeNode>> generics;
     // Canonical storage provenance for ownership and borrow escape analysis.
@@ -32,6 +54,10 @@ struct TypeNode {
     // equality.
     lanner::memory::StorageOrigin origin;
     std::vector<lanner::memory::StorageOrigin> nestedOrigins;
+    // Projection-aware origins are authoritative only when the completeness bit
+    // is true. Incomplete metadata falls back to the flat conservative set.
+    std::vector<NestedOriginProjection> nestedOriginProjections;
+    bool nestedOriginsProjectionComplete = false;
 };
 
 enum class ExprKind {
@@ -95,12 +121,13 @@ struct Stmt {
     std::unique_ptr<Expr> assignValue;
     std::string loopVar;
     std::unique_ptr<Expr> iterable;      // collection, or range start for `for i in a..b`
-    std::unique_ptr<Expr> rangeEnd;      // Lanner 3.0.0: non-null for `a..b` / `a..=b` loops
+    std::unique_ptr<Expr> rangeEnd;      // Lanner 4.0.0: non-null for `a..b` / `a..=b` loops
     bool rangeInclusive = false;         // true for `a..=b`
     std::vector<std::unique_ptr<Stmt>> body;
     std::vector<std::unique_ptr<Stmt>> elseBody;
     std::unique_ptr<Expr> guardCondition;
     std::unique_ptr<Stmt> guardBody;
+    bool takesPayload = false; // `take value is Ok/Err/Some(binding) -> ...` consumes only on a matching tag
     std::string comptimeName;
     std::unique_ptr<Expr> comptimeValue;
 };

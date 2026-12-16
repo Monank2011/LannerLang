@@ -1,0 +1,6 @@
+# Bootstrap completion scope. Every example not listed here must agree with the C++ oracle in the native sweep.
+# Excluded programs are refused by the native driver (fail closed, exit 1); the refusal is never a wrong binary.
+# Each exclusion needs a windowing, renderer, input and audio backend that the compiler does not provide.
+game_full      needs the GameWindow / GameRenderer / events / audio runtime (headless stub or real backend)
+game_graphics  needs the Graphics backend loader and window (dynamic OpenGL loading)
+game_opengl    needs the GL window, context and present calls (headless stub or real backend)

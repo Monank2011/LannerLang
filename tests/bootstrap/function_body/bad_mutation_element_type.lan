@@ -1,0 +1,4 @@
+main() i32:
+    xs: []i32 = []i32
+    xs.push("a")
+    return 0

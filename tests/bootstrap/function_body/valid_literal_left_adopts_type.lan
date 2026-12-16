@@ -1,0 +1,7 @@
+hexNibble(n: u64) u8:
+    if n < 10:
+        return (48 + n) as u8
+    return (87 + n) as u8
+
+main() i32:
+    return hexNibble(7) as i32 - 55

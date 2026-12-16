@@ -1,0 +1,5 @@
+main() i32:
+    c: u32 = 12
+    r: u32 = 6 / 2 & c
+    print(r)
+    return 0

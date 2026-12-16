@@ -1,0 +1,47 @@
+sourceCfgStructured(flag: bool, limit: i32) i32:
+    value: i32 = 0
+    if flag:
+        value = 1
+    elif limit > 0:
+        value = 2
+    else:
+        value = 0
+    while value < limit:
+        if value == 3:
+            break
+        value += 1
+        if value == 2:
+            continue
+    for idx in 0..3:
+        if idx == 1:
+            continue
+        while idx < 1:
+            break
+        value += idx
+    unsafe:
+        value += 0
+    flag -> value = 1
+    if value > 0:
+        return value
+    else:
+        trap()
+
+sourceCfgUnreachableTail() i32:
+    unreachable()
+    return 9
+
+sourceCfgUnsupportedBreak() i32:
+    break
+
+sourceCfgNestedTrapReturn(value: i32) i32:
+    return consumeValue(trap())
+
+sourceCfgTrapInCondition(value: bool) i32:
+    if consumeBool(trap()):
+        return 1
+    return 2
+
+sourceCfgConditionalTrap(value: bool) i32:
+    if value && consumeBool(trap()):
+        return 1
+    return 2

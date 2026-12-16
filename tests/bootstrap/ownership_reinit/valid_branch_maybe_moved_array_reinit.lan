@@ -1,0 +1,9 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [1, 2]
+    if true:
+        consume(values)
+    values = [7, 8]
+    return values[0] + values[1]

@@ -1,0 +1,3 @@
+main() i32:
+    b: Buffer = FS.list()
+    return 42

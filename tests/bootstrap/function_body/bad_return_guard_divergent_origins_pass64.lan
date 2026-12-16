@@ -1,0 +1,11 @@
+choose(flag: bool, left: View[i32], right: View[i32]) View[i32]:
+    flag -> return left
+    return right
+
+main() i32:
+    left_values: [1]i32 = [1]
+    right_values: [1]i32 = [2]
+    left: View[i32] = left_values[:]
+    right: View[i32] = right_values[:]
+    selected: View[i32] = choose(true, left, right)
+    return selected[0] - 1

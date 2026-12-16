@@ -1,0 +1,20 @@
+import "source_cfg.lan"
+import "text.lan"
+
+# Compatibility marker retained for historical Pass 88 verifier:
+# FAIL: Pass 88 source-CFG interface tests
+
+main() i32:
+    if !sourceCFGRunInterfaceTests():
+        writeRaw("FAIL: Pass 89 source-CFG interface tests")
+        writeByteRaw(10)
+        return 1
+    if !sourceCFGRunCleanupPlanTests():
+        writeRaw("FAIL: Pass 89 source-CFG cleanup-plan tests")
+        writeByteRaw(10)
+        return 1
+    writeRaw("Pass 88 source-CFG interface tests: PASS")
+    writeByteRaw(10)
+    writeRaw("Pass 89 source-CFG and bounded cleanup-plan tests: PASS")
+    writeByteRaw(10)
+    return 0

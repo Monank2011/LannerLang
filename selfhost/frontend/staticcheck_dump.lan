@@ -1,0 +1,35 @@
+# Self-hosted static initializer type-check gate. Input path: LANNER_SELFHOST_INPUT.
+# Unlike decls_dump.lan this intentionally runs the expression-type phase after declaration checks.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+import "comptime.lan"
+import "decls.lan"
+import "exprcheck.lan"
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if !ev.failed:
+        checkStaticInitializerTypes(&mut ps, &mut ev, &reg)
+    if ev.failed:
+        writeRaw("ERROR ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 1
+    writeRaw("OK")
+    writeByteRaw(10)
+    return 0

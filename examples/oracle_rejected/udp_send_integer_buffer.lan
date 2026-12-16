@@ -1,0 +1,4 @@
+main() i32:
+    s: Socket = Net.udpOpen()
+    n: isize = Net.udpSendTo(s, "127.0.0.1", 46885, 7, 1)
+    return 42

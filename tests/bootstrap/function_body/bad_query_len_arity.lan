@@ -1,0 +1,4 @@
+main() i32:
+    xs: []i32 = []i32
+    n: usize = xs.len(1)
+    return 0

@@ -1,0 +1,4 @@
+zed(x: Nope1) i32:
+    return 0
+alpha(y: Nope2) i32:
+    return 0

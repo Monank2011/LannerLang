@@ -1,0 +1,5 @@
+main() i32:
+    result: Result[[]i32, []i32] = Err([4, 7])
+    take result is Ok(values) -> trap()
+    take result is Err(errors) -> return errors[0] + errors[1]
+    return 0

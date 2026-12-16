@@ -1,0 +1,9 @@
+main() i32:
+    result: Result[[]i32, i32] = Ok([4, 5, 6])
+    marker: i32 = 0
+    take result is Ok(values) -> marker = 9
+    result = Err(0)
+    result is Err(code) -> return code
+    if marker == 9:
+        return 0
+    return 1

@@ -1,0 +1,5 @@
+main() i32:
+    total: i32 = 0
+    for item in 42:
+        total = total + item
+    return total

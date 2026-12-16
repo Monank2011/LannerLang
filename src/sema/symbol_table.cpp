@@ -15,8 +15,12 @@ Symbol* Scope::resolveLocal(const std::string& name) {
 }
 
 Symbol* Scope::resolve(const std::string& name) {
-    if (auto* local = resolveLocal(name)) return local;
-    return parentScope ? parentScope->resolve(name) : nullptr;
+    // Iterative: a block nested N deep has an N-long parent chain, and a recursive walk
+    // overflowed the C++ stack near 2000 nested `if` blocks (SIGSEGV instead of a diagnostic).
+    for (Scope* scope = this; scope; scope = scope->parentScope) {
+        if (auto* local = scope->resolveLocal(name)) return local;
+    }
+    return nullptr;
 }
 
 SymbolTable::SymbolTable() {

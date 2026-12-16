@@ -1,4 +1,4 @@
-# **Lanner 3.0.0 Memory Model**
+# **Lanner 4.0.0 Memory Model**
 
 Lanner's memory model is built around **ownership**, **exclusive access**, **non-owning views**, **storage origins**, and **regions**.
 
@@ -75,13 +75,67 @@ the source is no longer a valid owner.
 
 This prevents accidental reuse and later double destruction.
 
+At ownership joins, the checker tracks three states:
+
+- `Live`: the binding owns a valid value on all joined incoming paths.
+- `Moved`: ownership has transferred on all joined incoming paths.
+- `MaybeMoved`: reachable incoming paths disagree, or the binding is absent/uninitialized on at least one path.
+
+Reads and moves from `Moved` or `MaybeMoved` are rejected. An explicit whole-binding assignment can reinitialize a
+`Moved`/`MaybeMoved` binding after its right-hand side is validated, restoring `Live`; this is also what makes safe
+reinitialization before a repeated loop move possible.
+
+Pass 31 adds a statement-level CFG for the production checker. It gives `if`/guard paths separate edges, keeps `return`
+terminal, directs `break` to loop exits and `continue` to loop headers, and runs a worklist fixed-point solver over
+binding-identity `Read`, `Move`, and `Initialize` events. The loop-header state is now derived from all reachable
+backedges, not a name-anywhere heuristic. Consuming `take` effects and guard-binding initialization occur only on the
+matching guard edge; `for` iterable/range ownership effects are evaluated in a preheader and loop variables are
+reinitialized at body entry.
+
+Pass 32 adds expression-level CFG edges for logical `&&` and `||`. Ownership read/move events are attached to the AST
+expression that causes them, and the graph evaluates the left operand first, then either enters the RHS or skips it.
+Literal left operands (`false && rhs`, `true || rhs`, and their always-evaluate counterparts) prune the unreachable
+RHS edge. The typechecker still checks the RHS for type errors, but its ownership effects are discarded when a literal
+left operand guarantees that it is not evaluated. For a non-constant left operand, RHS effects join with the
+short-circuit path, so later reads/moves remain rejected when the owner may have been transferred. Tests cover nested
+logical expressions and native execution under `-O0`/`-O3` AddressSanitizer/leak checks.
+
+Pass 34 adds sparse per-place state for named field chains. Events can address a relative path such as `outer.inner.x`,
+missing path entries inherit their nearest ancestor state, and joins preserve sibling independence. A parent aggregate
+read is rejected when a descendant field is moved or MaybeMoved; reinitializing one field clears only that field's
+subtree. The solver validates events after its fixed point is reached, avoiding diagnostics based on a transient
+single-predecessor state. Ordinary field reads and named-field assignments emit these projection-aware events.
+
+Pass 41 adds runtime drop flags for each owning named field in local/parameter structs, recursively through nested named struct fields. Whole-binding initialization/reinitialization activates all flags in that projection subtree, whole-binding moves deactivate the root and all field flags, and named-field assignment reactivates only its own path and tracked descendants. Recursive cleanup first checks/clears the root flag, then checks and clears each owning field flag before invoking that field's destructor logic. Arrays/elements and Optional/Result payload internals remain whole-field cleanup units. These runtime flags do not enable source-level partial moves: semantic ownership-state and self-hosted checker parity remain prerequisites. See `docs/OWNERSHIP_FIELD_DROP_FLAGS_PASS_41.md`.
+
+Pass 40 extends transfer-aware borrow regressions across conditional rebinds, early returns, nested `unsafe` scopes,
+`break`/`continue`, and repeated rebinds. Assignment boundaries reject a local storage origin deeper than the destination
+scope, including direct/nested origins, so a View into a consuming-guard payload cannot escape that guard-local owner.
+The check remains conservative and is not a complete region/points-to analysis. See
+`docs/OWNERSHIP_BORROW_TRANSFER_EDGES_PASS_40.md`.
+
+Pass 35 adds projection-aware storage-origin facts to `TypeNode`. Struct literal origins are attached beneath each field
+path, and nested aggregate paths are rebased beneath their containing field. When the projection map is complete, reading
+`outer.inner.view` selects only that subtree's origins, so unrelated sibling lifetimes do not contaminate the result.
+Opaque/incomplete payload origins remain attached conservatively to their containing subtree. Named-field assignment
+updates only its path when the destination map is complete. See `docs/OWNERSHIP_NESTED_ORIGIN_PROJECTION_PASS_35.md`.
+
+This remains a bounded ownership/borrow analysis. Array/index/slice accesses collapse to the whole binding, and borrow
+conflict/state analysis is not yet generally per-place. Source-level partial field moves remain rejected because runtime
+drop flags and destruction still operate per binding rather than per field. Exceptional/trap exits and expression effects
+beyond logical short-circuit are not fully modeled. Direct `&T`, `View[T]`, and `EditView[T]` payload extraction remains
+unsupported. Full CTest, complete self-host semantic parity and typed/recursive bootstrap remain open.
+
 ---
 
 ## **5. Projection safety**
 
 Field and index expressions do not silently extract owning subobjects merely because they appear in an expression.
 
-This avoids accidental partial moves from structures and collections.
+The production analysis now tracks named field paths for diagnostics/state joins, and the LLVM backend has per-field runtime
+flags for owning named struct fields. Source-level partial moves remain fail-closed until semantic ownership states, runtime
+flags, and the restricted self-hosted checker agree on partial initialization and destruction. Index and slice projections
+remain whole-binding conservative because their alias/disjointness relationships are not yet proven.
 
 ---
 
@@ -134,6 +188,8 @@ borrow ends
 ```
 
 This is particularly important for permitting mutation again as soon as a temporary access is finished.
+
+Assignments also obey lexical origin constraints. A View/reference or aggregate that captures a borrow from local storage may not be assigned into a binding or named-field destination whose scope outlives that storage. This includes a View into an owned payload binding introduced by a consuming `take` guard: the source token ending at guard-scope exit does not make an escaped View safe. The current check uses local binding scope depth and origin names, so unresolved Local origins fail closed; this is a bounded outlives check, not a general region solver. See `docs/OWNERSHIP_BORROW_TRANSFER_EDGES_PASS_40.md`.
 
 ---
 
@@ -268,7 +324,14 @@ Nested cleanup is tracked for supported owning structures including:
 - Result payloads
 - nested aggregates
 
-A moved-from owner is not destroyed as though it still owned the original resource.
+For each owning local or by-value owning parameter, code generation maintains a runtime drop flag. The flag is
+initialized inactive before local initialization and activated after the value is stored. Ownership transfer clears
+the source flag; replacement first runs guarded cleanup and then activates the destination. Scope exits, early returns,
+`break`, `continue`, and branch-specific exits consult the runtime flag, clear it before recursive destruction, and
+therefore do not rely on a single compile-time moved/cleaned bit to represent several runtime paths.
+
+A moved-from owner is not destroyed as though it still owned the original resource. The flag is a backend mechanism,
+not a user-visible reference count, and does not make unsupported aggregate layouts or borrowing patterns valid.
 
 ---
 
@@ -277,8 +340,15 @@ A moved-from owner is not destroyed as though it still owned the original resour
 An Optional or Result can contain an owning payload.
 
 Construction, transfer, extraction, return, and destruction must all preserve the payload's ownership state.
-
 The compiler cannot silently duplicate an owning payload merely because it is wrapped in another type.
+
+Non-consuming patterns (`r is Ok(v)`, `r is Err(e)`, or `o is Some(v)`) borrow a non-copy payload and keep the enclosing owner active. They do not transfer ownership.
+
+The explicit form `take value is Ok(payload) -> statement`, `take value is Err(payload) -> statement`, or `take optional is Some(payload) -> statement` consumes the payload only when its tag matches. The source must be a named local Optional/Result owner. In the matching branch, the backend extracts the active field, disables the source drop flag, and initializes the binding as the payload's new owner. In the non-matching branch, the source drop flag is unchanged. Thus the two runtime paths never both retain destruction responsibility for the same active payload.
+
+A guard body that can fall through joins the post-match (moved) state with the unmatched (live) state. The resulting binding is `MaybeMoved` and must be reinitialized before another ownership-sensitive use. A body that returns only on the matching path does not poison the unmatched continuation, because that continuation exists only for the non-matching tag.
+
+The first implementation is intentionally bounded: the source must be a local identifier, and direct `&T`, `View[T]`, and `EditView[T]` payload extraction is rejected pending stronger origin propagation. Nested origins are conservatively carried to the extracted payload. This does not implement general destructuring or a full control-flow-graph ownership solver.
 
 ---
 
@@ -374,3 +444,12 @@ Lanner therefore relies on multiple layers of validation:
 - ongoing fuzzing and review
 
 The model is designed so that common memory errors are rejected by construction rather than left entirely to programmer discipline.
+
+
+## **25. Per-edge borrow-state propagation**
+
+The production checker records borrow starts, ends, reads, writes and moves as events on its AST-derived control-flow graph. A worklist propagates active borrow-token records to reachable successors, joins alternative records at branches, and iterates loop backedges until states stabilize. A release removes only the matching token, so two borrows of the same place do not accidentally share cleanup responsibility.
+
+Conflict diagnostics are evaluated against the converged incoming states. This avoids accepting a conflict merely because a predecessor had not yet been visited, and avoids reporting a temporary conflict from an incomplete join. Return, break and continue use the control-flow edges already represented by the graph, with scope/iteration cleanup events attached to the corresponding nodes.
+
+This is a bounded production-checker analysis, not a complete points-to or raw-pointer alias solver. Dynamic index/slice aliasing remains conservative, the self-hosted restricted checker does not yet have equivalent per-edge borrow analysis, and source-level partial moves remain disabled until runtime drop flags and destruction work per field. See `docs/OWNERSHIP_BORROW_CFG_PASS_37.md` for the implementation contract and verification boundaries.

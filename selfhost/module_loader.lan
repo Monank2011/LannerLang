@@ -1,0 +1,644 @@
+# Lanner-written module loader for the native self-hosting compiler.
+# Mirrors the production driver's import expansion and alias namespace rewriting.
+import "frontend/lexer.lan" as moduleLex
+
+ModuleImport[line: usize, path: string, alias: string, expanded: string]
+ModuleInfo[path: string, prefix: string, names: string]
+ModuleAlias[name: string, infoIndex: usize]
+ModuleEdit[start: usize, finish: usize, replacement: string]
+ModuleLoaderState[loaded: []string, stack: []string, modules: []ModuleInfo, allocations: []ModuleAllocation, failed: bool, message: string]
+ModuleLoadResult[source: []u8, failed: bool, message: string]
+ModuleAllocation[ptr: *mut u8]
+
+loaderIsSpace(c: u8) bool:
+    return c == 32 || c == 9 || c == 13
+
+loaderIsAlpha(c: u8) bool:
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+
+loaderIsDigit(c: u8) bool:
+    return c >= 48 && c <= 57
+
+loaderIsIdentContinue(c: u8) bool:
+    return loaderIsAlpha(c) || loaderIsDigit(c)
+
+loaderLineEnd(src: &[]u8, start: usize) usize:
+    i: usize = start
+    while i < src.len() && src[i] != 10:
+        i = i + 1
+    return i
+
+loaderAppendRange(out: &mut []u8, src: &[]u8, start: usize, finish: usize):
+    i: usize = start
+    while i < finish:
+        out.push(src[i])
+        i = i + 1
+
+loaderAppendString(out: &mut []u8, s: string):
+    i: usize = 0
+    while i < stringLen(s):
+        out.push(s[i])
+        i = i + 1
+
+loaderCopyBytes(src: &[]u8) []u8:
+    out: []u8 = []u8
+    loaderAppendRange(&mut out, src, 0, src.len())
+    return out
+
+loaderStringEqual(a: string, b: string) bool:
+    na: usize = stringLen(a)
+    nb: usize = stringLen(b)
+    if na != nb:
+        return false
+    for i in 0..na:
+        if a[i] != b[i]:
+            return false
+    return true
+
+loaderSliceEqualString(src: &[]u8, start: usize, size: usize, s: string) bool:
+    if size != stringLen(s):
+        return false
+    for i in 0..size:
+        if src[start + i] != s[i]:
+            return false
+    return true
+
+loaderStarts(src: &[]u8, start: usize, finish: usize, word: string) bool:
+    n: usize = stringLen(word)
+    if finish - start < n:
+        return false
+    for i in 0..n:
+        if src[start + i] != word[i]:
+            return false
+    return true
+
+loaderMakeString(state: &mut ModuleLoaderState, bytes: &[]u8) string:
+    n: usize = bytes.len()
+    raw: *mut u8 = allocAligned(n + 1, 8)
+    result: string = ""
+    unsafe:
+        for i in 0..n:
+            raw[i] = bytes[i]
+        raw[n] = 0
+        result = raw as string
+    state.allocations.push(ModuleAllocation[ptr: raw])
+    return result
+
+loaderStringBytes(s: string) []u8:
+    out: []u8 = []u8
+    for i in 0..stringLen(s):
+        out.push(s[i])
+    return out
+
+loaderNormalizePath(state: &mut ModuleLoaderState, src: &[]u8) string:
+    out: []u8 = []u8
+    starts: []usize = []usize
+    sizes: []usize = []usize
+    n: usize = src.len()
+    absolute: bool = n > 0 && (src[0] == 47 || src[0] == 92)
+    drive: bool = n >= 3 && loaderIsAlpha(src[0]) && src[1] == 58 && (src[2] == 47 || src[2] == 92)
+    i: usize = 0
+    if drive:
+        out.push(src[0])
+        out.push(58)
+        out.push(47)
+        i = 3
+        absolute = true
+    elif absolute:
+        out.push(47)
+        while i < n && (src[i] == 47 || src[i] == 92):
+            i = i + 1
+    while i <= n:
+        while i < n && (src[i] == 47 || src[i] == 92):
+            i = i + 1
+        begin: usize = i
+        while i < n && src[i] != 47 && src[i] != 92:
+            i = i + 1
+        finish: usize = i
+        size: usize = finish - begin
+        if size == 0:
+            break
+        isSingleDot: bool = size == 1 && src[begin] == 46
+        if !isSingleDot:
+            if size == 2 && src[begin] == 46 && src[begin + 1] == 46:
+                if starts.len() > 0:
+                    last: usize = starts[starts.len() - 1]
+                    lastSize: usize = sizes[sizes.len() - 1]
+                    lastDotDot: bool = lastSize == 2 && out[last] == 46 && out[last + 1] == 46
+                    if !lastDotDot:
+                        target: usize = last
+                        if target > 0 && out[target - 1] == 47:
+                            target = target - 1
+                        while out.len() > target:
+                            out.pop()
+                        starts.pop()
+                        sizes.pop()
+                    elif !absolute:
+                        if out.len() > 0 && out[out.len() - 1] != 47:
+                            out.push(47)
+                        starts.push(out.len())
+                        sizes.push(2)
+                        out.push(46)
+                        out.push(46)
+                elif !absolute:
+                    if out.len() > 0 && out[out.len() - 1] != 47:
+                        out.push(47)
+                    starts.push(out.len())
+                    sizes.push(2)
+                    out.push(46)
+                    out.push(46)
+            else:
+                if out.len() > 0 && out[out.len() - 1] != 47:
+                    out.push(47)
+                starts.push(out.len())
+                sizes.push(size)
+                loaderAppendRange(&mut out, src, begin, finish)
+        if i < n:
+            i = i + 1
+    if out.len() == 0:
+        out.push(46)
+    return loaderMakeString(state, &out)
+
+loaderResolvePath(state: &mut ModuleLoaderState, parent: string, child: &[]u8) string:
+    childPath: []u8 = []u8
+    loaderAppendRange(&mut childPath, child, 0, child.len())
+    hasExtension: bool = childPath.len() >= 4 && childPath[childPath.len() - 4] == 46 && childPath[childPath.len() - 3] == 108 && childPath[childPath.len() - 2] == 97 && childPath[childPath.len() - 1] == 110
+    if !hasExtension:
+        childPath.push(46)
+        childPath.push(108)
+        childPath.push(97)
+        childPath.push(110)
+    childAbsolute: bool = childPath.len() > 0 && (childPath[0] == 47 || childPath[0] == 92)
+    childDrive: bool = childPath.len() >= 3 && loaderIsAlpha(childPath[0]) && childPath[1] == 58 && (childPath[2] == 47 || childPath[2] == 92)
+    if childAbsolute || childDrive:
+        return loaderNormalizePath(state, &childPath)
+    joined: []u8 = []u8
+    parentLen: usize = stringLen(parent)
+    dirEnd: usize = 0
+    for i in 0..parentLen:
+        if parent[i] == 47 || parent[i] == 92:
+            dirEnd = i + 1
+    for i in 0..dirEnd:
+        joined.push(parent[i])
+    loaderAppendRange(&mut joined, &childPath, 0, childPath.len())
+    return loaderNormalizePath(state, &joined)
+
+loaderParseImportLine(state: &mut ModuleLoaderState, src: &[]u8, start: usize, finish: usize, line: usize) ModuleImport:
+    spec: ModuleImport = ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    end: usize = finish
+    if end > start && src[end - 1] == 13:
+        end = end - 1
+    if !loaderStarts(src, start, end, "import"):
+        return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    if end <= start + 6 || !loaderIsSpace(src[start + 6]):
+        return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    i: usize = start + 6
+    while i < end && (src[i] == 32 || src[i] == 9):
+        i = i + 1
+    if i >= end || src[i] != 34:
+        return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    i = i + 1
+    pathBytes: []u8 = []u8
+    aliasBytes: []u8 = []u8
+    pathStart: usize = i
+    while i < end && src[i] != 34:
+        i = i + 1
+    if i >= end:
+        return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    loaderAppendRange(&mut pathBytes, src, pathStart, i)
+    i = i + 1
+    while i < end && (src[i] == 32 || src[i] == 9):
+        i = i + 1
+    if i < end && src[i] != 35:
+        if i + 2 >= end || src[i] != 97 || src[i + 1] != 115 || !loaderIsSpace(src[i + 2]):
+            return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+        i = i + 3
+        while i < end && (src[i] == 32 || src[i] == 9):
+            i = i + 1
+        aliasStart: usize = i
+        if i >= end || !loaderIsAlpha(src[i]):
+            return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+        i = i + 1
+        while i < end && loaderIsIdentContinue(src[i]):
+            i = i + 1
+        loaderAppendRange(&mut aliasBytes, src, aliasStart, i)
+        while i < end && (src[i] == 32 || src[i] == 9):
+            i = i + 1
+        if i < end && src[i] != 35:
+            return ModuleImport[line: line, path: "", alias: "", expanded: ""]
+    spec.path = loaderMakeString(state, &pathBytes)
+    spec.alias = loaderMakeString(state, &aliasBytes)
+    return spec
+
+loaderParseImports(state: &mut ModuleLoaderState, src: &[]u8, specs: &mut []ModuleImport) []u8:
+    clean: []u8 = []u8
+    i: usize = 0
+    line: usize = 0
+    while i < src.len():
+        start: usize = i
+        finish: usize = loaderLineEnd(src, start)
+        spec: ModuleImport = loaderParseImportLine(state, src, start, finish, line)
+        if stringLen(spec.path) > 0:
+            specs.push(spec)
+            for j in start..finish:
+                clean.push(32)
+        else:
+            loaderAppendRange(&mut clean, src, start, finish)
+        if finish < src.len():
+            clean.push(10)
+            i = finish + 1
+        else:
+            i = finish
+        line = line + 1
+    return clean
+
+loaderNameLike(kind: u8) bool:
+    return kind == TK_Identifier || kind == TK_Packed || kind == TK_Align || kind == TK_Section || kind == TK_ThreadLocal || kind == TK_Fn
+
+loaderEncodeNames(state: &mut ModuleLoaderState, names: &[]string) string:
+    encoded: []u8 = []u8
+    for i in 0..names.len():
+        loaderAppendString(&mut encoded, names[i])
+        encoded.push(10)
+    return loaderMakeString(state, &encoded)
+
+loaderNamesContainSlice(names: string, pool: &[]u8, start: usize, size: usize) bool:
+    i: usize = 0
+    total: usize = stringLen(names)
+    while i < total:
+        begin: usize = i
+        while i < total && names[i] != 10:
+            i = i + 1
+        if i - begin == size:
+            same: bool = true
+            for j in 0..size:
+                if names[begin + j] != pool[start + j]:
+                    same = false
+                    break
+            if same:
+                return true
+        i = i + 1
+    return false
+
+loaderStringArrayContains(xs: &[]string, value: string) bool:
+    for i in 0..xs.len():
+        if loaderStringEqual(xs[i], value):
+            return true
+    return false
+
+loaderTokenString(state: &mut ModuleLoaderState, pool: &[]u8, start: usize, size: usize) string:
+    bytes: []u8 = []u8
+    loaderAppendRange(&mut bytes, pool, start, start + size)
+    return loaderMakeString(state, &bytes)
+
+loaderCollectNames(state: &mut ModuleLoaderState, src: &[]u8) []string:
+    names: []string = []string
+    lineStart: usize = 0
+    while lineStart < src.len():
+        lineFinish: usize = loaderLineEnd(src, lineStart)
+        i: usize = lineStart
+        while i < lineFinish && (src[i] == 32 || src[i] == 9 || src[i] == 13):
+            i = i + 1
+        # Only declarations at indentation depth zero are exported by a module.
+        # Scanning indented locals here accidentally turned local names into exports,
+        # causing unrelated identifiers to be namespace-mangled by the outer import.
+        if i == lineStart && i < lineFinish && src[i] != 35:
+            firstStart: usize = i
+            if loaderIsAlpha(src[i]):
+                i = i + 1
+                while i < lineFinish && loaderIsIdentContinue(src[i]):
+                    i = i + 1
+                firstSize: usize = i - firstStart
+                isExtern: bool = loaderSliceEqualString(src, firstStart, firstSize, "extern")
+                isPacked: bool = loaderSliceEqualString(src, firstStart, firstSize, "packed")
+                isEnum: bool = loaderSliceEqualString(src, firstStart, firstSize, "enum")
+                isComptime: bool = loaderSliceEqualString(src, firstStart, firstSize, "comptime")
+                isStatic: bool = loaderSliceEqualString(src, firstStart, firstSize, "static")
+                isUnsafe: bool = loaderSliceEqualString(src, firstStart, firstSize, "unsafe")
+                if !isExtern:
+                    nameStart: usize = firstStart
+                    nameSize: usize = firstSize
+                    forceName: bool = false
+                    if isPacked || isEnum || isComptime || isStatic || isUnsafe:
+                        j: usize = i
+                        while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                            j = j + 1
+                        if isStatic:
+                            continueMods: bool = true
+                            while continueMods:
+                                continueMods = false
+                                if loaderStarts(src, j, lineFinish, "mut") && j + 3 <= lineFinish && (j + 3 == lineFinish || !loaderIsIdentContinue(src[j + 3])):
+                                    j = j + 3
+                                    continueMods = true
+                                elif loaderStarts(src, j, lineFinish, "thread_local") && j + 12 <= lineFinish && (j + 12 == lineFinish || !loaderIsIdentContinue(src[j + 12])):
+                                    j = j + 12
+                                    continueMods = true
+                                while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                                    j = j + 1
+                            attrLoop: bool = true
+                            while attrLoop && j < lineFinish:
+                                attrLoop = false
+                                if loaderStarts(src, j, lineFinish, "align"):
+                                    j = j + 5
+                                    while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                                        j = j + 1
+                                    if j < lineFinish && src[j] == 40:
+                                        nesting: i32 = 0
+                                        while j < lineFinish:
+                                            if src[j] == 40:
+                                                nesting = nesting + 1
+                                            elif src[j] == 41:
+                                                nesting = nesting - 1
+                                            j = j + 1
+                                            if nesting == 0:
+                                                break
+                                    attrLoop = true
+                                elif loaderStarts(src, j, lineFinish, "section"):
+                                    j = j + 7
+                                    while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                                        j = j + 1
+                                    if j < lineFinish && src[j] == 34:
+                                        j = j + 1
+                                        while j < lineFinish && src[j] != 34:
+                                            j = j + 1
+                                        if j < lineFinish:
+                                            j = j + 1
+                                    attrLoop = true
+                                while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                                    j = j + 1
+                        nameStart = j
+                        if nameStart < lineFinish && loaderIsAlpha(src[nameStart]):
+                            j = nameStart + 1
+                            while j < lineFinish && loaderIsIdentContinue(src[j]):
+                                j = j + 1
+                            nameSize = j - nameStart
+                            while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                                j = j + 1
+                            if isEnum || isStatic || isComptime:
+                                # A comptime global uses `comptime NAME = ...`, so
+                                # its exported name is followed by `=`, not `(` or `[`. 
+                                # It still must be collected and namespace-rewritten.
+                                forceName = true
+                            else:
+                                forceName = j < lineFinish && (src[j] == 40 || src[j] == 91)
+                        else:
+                            nameSize = 0
+                    else:
+                        nameStart = firstStart
+                        nameSize = firstSize
+                        j = i
+                        while j < lineFinish && (src[j] == 32 || src[j] == 9):
+                            j = j + 1
+                        forceName = j < lineFinish && (src[j] == 40 || src[j] == 91)
+                    if nameSize > 0 && forceName:
+                        name: string = loaderTokenString(state, src, nameStart, nameSize)
+                        if !loaderStringArrayContains(&names, name):
+                            names.push(name)
+        if lineFinish < src.len():
+            lineStart = lineFinish + 1
+        else:
+            lineStart = src.len()
+    return names
+
+loaderModuleInfoIndex(state: &ModuleLoaderState, path: string) i32:
+    for i in 0..state.modules.len():
+        if loaderStringEqual(state.modules[i].path, path):
+            return i as i32
+    return -1
+
+loaderFindAlias(aliases: &[]ModuleAlias, pool: &[]u8, start: usize, size: usize) i32:
+    for i in 0..aliases.len():
+        if loaderSliceEqualString(pool, start, size, aliases[i].name):
+            return aliases[i].infoIndex as i32
+    return -1
+
+loaderPrefixedName(prefix: string, pool: &[]u8, start: usize, size: usize) []u8:
+    out: []u8 = []u8
+    loaderAppendString(&mut out, prefix)
+    loaderAppendRange(&mut out, pool, start, start + size)
+    return out
+
+loaderRewriteSource(state: &mut ModuleLoaderState, src: &[]u8, ownNames: string, ownPrefix: string, aliases: &[]ModuleAlias) []u8:
+    if stringLen(ownPrefix) == 0 && aliases.len() == 0:
+        out: []u8 = []u8
+        loaderAppendRange(&mut out, src, 0, src.len())
+        return out
+    lx: moduleLex__Lexer = moduleLex__newLexer(loaderCopyBytes(src))
+    moduleLex__tokenize(&mut lx)
+    if lx.failed:
+        out: []u8 = []u8
+        loaderAppendRange(&mut out, src, 0, src.len())
+        return out
+    tokenCount: usize = lx.tokens.len()
+    skip: []bool = []bool
+    for i in 0..tokenCount:
+        skip.push(false)
+    groups: []i32 = []i32
+    for i in 0..tokenCount:
+        kind: u8 = lx.tokens[i].kind
+        if kind == TK_LBracket:
+            structGroup: bool = i > 0 && loaderNameLike(lx.tokens[i - 1].kind) && i + 2 < tokenCount && loaderNameLike(lx.tokens[i + 1].kind) && lx.tokens[i + 2].kind == TK_Colon
+            if structGroup:
+                groups.push(1)
+            else:
+                groups.push(0)
+        elif kind == TK_LParen || kind == TK_LBrace:
+            groups.push(0)
+        elif kind == TK_RBracket || kind == TK_RParen || kind == TK_RBrace:
+            if groups.len() > 0:
+                groups.pop()
+        elif loaderNameLike(kind) && groups.len() > 0 && groups[groups.len() - 1] == 1 && i + 1 < tokenCount && lx.tokens[i + 1].kind == TK_Colon && i > 0 && (lx.tokens[i - 1].kind == TK_LBracket || lx.tokens[i - 1].kind == TK_Comma):
+            skip[i] = true
+    for i in 0..tokenCount:
+        if lx.tokens[i].kind != TK_Enum:
+            continue
+        j: usize = i + 1
+        while j < tokenCount && lx.tokens[j].kind != TK_NewlineIndent:
+            j = j + 1
+        depth: i32 = 0
+        while j < tokenCount:
+            k: u8 = lx.tokens[j].kind
+            if k == TK_NewlineIndent:
+                depth = depth + 1
+            elif k == TK_NewlineDedent:
+                depth = depth - 1
+                if depth == 0:
+                    break
+            elif depth > 0 && loaderNameLike(k):
+                skip[j] = true
+            j = j + 1
+    lineStarts: []usize = []usize
+    lineStarts.push(0)
+    i: usize = 0
+    while i < src.len():
+        if src[i] == 13:
+            if i + 1 < src.len() && src[i + 1] == 10:
+                i = i + 1
+            lineStarts.push(i + 1)
+        elif src[i] == 10:
+            lineStarts.push(i + 1)
+        i = i + 1
+    edits: []ModuleEdit = []ModuleEdit
+    i = 0
+    while i < tokenCount:
+        tokKind: u8 = lx.tokens[i].kind
+        tokTextStart: usize = lx.tokens[i].textStart
+        tokTextLen: usize = lx.tokens[i].textLen
+        tokLine: i32 = lx.tokens[i].line
+        tokCol: i32 = lx.tokens[i].col
+        if !loaderNameLike(tokKind) || skip[i]:
+            i = i + 1
+            continue
+        if i > 0 && lx.tokens[i - 1].kind == TK_Dot:
+            i = i + 1
+            continue
+        if i + 2 < tokenCount && lx.tokens[i + 1].kind == TK_Dot && loaderNameLike(lx.tokens[i + 2].kind):
+            aliasIndex: i32 = loaderFindAlias(aliases, &lx.pool, tokTextStart, tokTextLen)
+            if aliasIndex >= 0:
+                memberStart: usize = lx.tokens[i + 2].textStart
+                memberSize: usize = lx.tokens[i + 2].textLen
+                memberLine: usize = (lx.tokens[i + 2].line - 1) as usize
+                if loaderNamesContainSlice(state.modules[aliasIndex as usize].names, &lx.pool, memberStart, memberSize):
+                    lineIdx: usize = (tokLine - 1) as usize
+                    if lineIdx < lineStarts.len() && memberLine < lineStarts.len():
+                        begin: usize = lineStarts[lineIdx] + (tokCol - 1) as usize
+                        finish: usize = lineStarts[memberLine] + (lx.tokens[i + 2].col - 1) as usize + memberSize
+                        replBytes: []u8 = loaderPrefixedName(state.modules[aliasIndex as usize].prefix, &lx.pool, memberStart, memberSize)
+                        repl: string = loaderMakeString(state, &replBytes)
+                        edits.push(ModuleEdit[start: begin, finish: finish, replacement: repl])
+                    i = i + 3
+                    continue
+        if stringLen(ownPrefix) > 0 && loaderNamesContainSlice(ownNames, &lx.pool, tokTextStart, tokTextLen):
+            lineIdx2: usize = (tokLine - 1) as usize
+            if lineIdx2 < lineStarts.len():
+                begin2: usize = lineStarts[lineIdx2] + (tokCol - 1) as usize
+                finish2: usize = begin2 + tokTextLen
+                replBytes2: []u8 = loaderPrefixedName(ownPrefix, &lx.pool, tokTextStart, tokTextLen)
+                repl2: string = loaderMakeString(state, &replBytes2)
+                edits.push(ModuleEdit[start: begin2, finish: finish2, replacement: repl2])
+        i = i + 1
+    out2: []u8 = []u8
+    cursor: usize = 0
+    for ei in 0..edits.len():
+        if edits[ei].start < cursor || edits[ei].finish > src.len():
+            continue
+        loaderAppendRange(&mut out2, src, cursor, edits[ei].start)
+        loaderAppendString(&mut out2, edits[ei].replacement)
+        cursor = edits[ei].finish
+    loaderAppendRange(&mut out2, src, cursor, src.len())
+    return out2
+
+# Pass 101: a missing or unreadable file must be a diagnostic, not a runtime trap. `readFile` traps on
+# failure (by design, for user programs), so the loader checks readability with a shell test first.
+loaderShellQuoteBytes(path: string) []u8:
+    out: []u8 = []u8
+    out.push(39)
+    i: usize = 0
+    while i < stringLen(path):
+        c: u8 = path[i]
+        if c == 39:
+            out.push(39)
+            out.push(92)
+            out.push(39)
+            out.push(39)
+        else:
+            out.push(c)
+        i = i + 1
+    out.push(39)
+    return out
+
+loaderReadable(state: &mut ModuleLoaderState, path: string) bool:
+    quoted: []u8 = loaderShellQuoteBytes(path)
+    cmd: []u8 = []u8
+    loaderAppendString(&mut cmd, "test -f ")
+    for qi in 0..quoted.len():
+        cmd.push(quoted[qi])
+    loaderAppendString(&mut cmd, " && test -r ")
+    for qi in 0..quoted.len():
+        cmd.push(quoted[qi])
+    return Shell.run(loaderMakeString(state, &cmd)) == 0
+
+loaderLoadModule(state: &mut ModuleLoaderState, path: string, alias: string) []u8:
+    for i in 0..state.stack.len():
+        if loaderStringEqual(state.stack[i], path):
+            state.failed = true
+            state.message = "module import cycle"
+            return []u8
+    for i in 0..state.loaded.len():
+        if loaderStringEqual(state.loaded[i], path):
+            return []u8
+    state.loaded.push(path)
+    state.stack.push(path)
+    if !loaderReadable(state, path):
+        missingMsg: []u8 = []u8
+        loaderAppendString(&mut missingMsg, "module import not found: ")
+        loaderAppendString(&mut missingMsg, path)
+        state.failed = true
+        state.message = loaderMakeString(state, &missingMsg)
+        return []u8
+    src: []u8 = readFile(path)
+    specs: []ModuleImport = []ModuleImport
+    clean: []u8 = loaderParseImports(state, &src, &mut specs)
+    for i in 0..specs.len():
+        childPathBytes: []u8 = loaderStringBytes(specs[i].path)
+        childPath: string = loaderResolvePath(state, path, &childPathBytes)
+        childAlias: string = specs[i].alias
+        childExpanded: []u8 = loaderLoadModule(state, childPath, childAlias)
+        specs[i].expanded = loaderMakeString(state, &childExpanded)
+        if state.failed:
+            state.stack.pop()
+            return []u8
+    names: []string = loaderCollectNames(state, &clean)
+    prefixBytes: []u8 = []u8
+    if stringLen(alias) > 0:
+        loaderAppendString(&mut prefixBytes, alias)
+        prefixBytes.push(95)
+        prefixBytes.push(95)
+    prefix: string = loaderMakeString(state, &prefixBytes)
+    encodedNames: string = loaderEncodeNames(state, &names)
+    info: ModuleInfo = ModuleInfo[path: path, prefix: prefix, names: encodedNames]
+    state.modules.push(info)
+    aliases: []ModuleAlias = []ModuleAlias
+    for i in 0..specs.len():
+        if stringLen(specs[i].alias) > 0:
+            childPathBytes2: []u8 = loaderStringBytes(specs[i].path)
+            childPath2: string = loaderResolvePath(state, path, &childPathBytes2)
+            childIndex: i32 = loaderModuleInfoIndex(state, childPath2)
+            if childIndex >= 0:
+                aliasName: string = specs[i].alias
+                aliases.push(ModuleAlias[name: aliasName, infoIndex: childIndex as usize])
+    rewritten: []u8 = loaderRewriteSource(state, &clean, state.modules[state.modules.len() - 1].names, state.modules[state.modules.len() - 1].prefix, &aliases)
+    out: []u8 = []u8
+    pos: usize = 0
+    line: usize = 0
+    specIndex: usize = 0
+    while pos < rewritten.len():
+        start: usize = pos
+        finish: usize = loaderLineEnd(&rewritten, start)
+        if specIndex < specs.len() && specs[specIndex].line == line:
+            loaderAppendString(&mut out, specs[specIndex].expanded)
+            out.push(10)
+            specIndex = specIndex + 1
+        else:
+            loaderAppendRange(&mut out, &rewritten, start, finish)
+            out.push(10)
+        if finish < rewritten.len():
+            pos = finish + 1
+        else:
+            pos = finish
+        line = line + 1
+    state.stack.pop()
+    return out
+
+loaderExpandImports(path: string) ModuleLoadResult:
+    state: ModuleLoaderState = ModuleLoaderState[loaded: []string, stack: []string, modules: []ModuleInfo, allocations: []ModuleAllocation, failed: false, message: ""]
+    rootBytes: []u8 = loaderStringBytes(path)
+    root: string = loaderNormalizePath(&mut state, &rootBytes)
+    source: []u8 = loaderLoadModule(&mut state, root, "")
+    result: ModuleLoadResult = ModuleLoadResult[source: source, failed: state.failed, message: state.message]
+    # Pass 101: on failure the message lives in one of these allocations and is read by the caller, so keep
+    # them. The process exits right after a failed load, so nothing is leaked for long.
+    if !state.failed:
+        for i in 0..state.allocations.len():
+            deallocAligned(state.allocations[i].ptr)
+    return result

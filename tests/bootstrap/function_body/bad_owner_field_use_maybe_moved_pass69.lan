@@ -1,0 +1,11 @@
+OwnerBox[items: []i32, count: i32]
+
+consumeBox(box: OwnerBox) void:
+    return
+
+main() i32:
+    box: OwnerBox = OwnerBox[items: [1], count: 7]
+    choose: bool = true
+    if choose:
+        consumeBox(box)
+    return box.items.len() as i32

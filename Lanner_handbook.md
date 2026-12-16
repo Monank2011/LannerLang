@@ -1,4 +1,4 @@
-# **LannerLang 3.0.0 Handbook**
+# **LannerLang 4.0.0 Handbook**
 > **The practical language guide**
 
 Lanner was created and is developed by **Monank Gohil**, who began developing the language at age **15**.
@@ -196,7 +196,13 @@ enum ErrorCode:
 
 x: i32? = none
 
-Optionals represent a value that may be absent.
+Optionals represent a value that may be absent. For supported payload types, an explicit consuming guard extracts a present payload:
+
+```lanner
+take optional is Some(value) -> consume(value)
+```
+
+A non-consuming guard borrows a non-Copy payload. Direct reference and `View` payload extraction remains unsupported.
 
 ### **4.8 Results**
 
@@ -211,6 +217,11 @@ Guards can destructure them:
 
 r is Ok(v) -> return v
 r is Err(e) -> return 1
+
+take result is Ok(v) -> consume(v)
+take result is Err(e) -> report(e)
+
+The `take` form transfers a payload only when the requested tag matches. On mismatch, the original Result remains owned; an ownership join can require explicit reinitialization before further use.
 
 ## **5. CONTROL FLOW**
 
@@ -238,7 +249,7 @@ Loop controls:
 break
 continue
 
-### Range loops, `elif`, and compound assignment (3.0.0)
+### Range loops, `elif`, and compound assignment
 
 ```lanner
 classify(n: i32) i32:
@@ -332,7 +343,11 @@ An ordinary value is owned. For non-copy resources, moving transfers ownership.
 
 When a non-copy value moves from one owner to another, the old owner can no longer be used as though it still owns the resource.
 
-This protects against use-after-move and double destruction.
+This protects against use-after-move and double destruction. The production checker now uses a statement-level
+control-flow graph and a worklist fixed point to reason about ownership across branches and loop backedges. An explicit
+whole-binding assignment can restore a moved or maybe-moved owner to `Live`; an owner that is reinitialized before each
+move in a loop can be accepted safely. This analysis is currently binding-level and does not replace the separate
+borrow/origin checks; field/index partial moves and direct reference/View payload extraction remain unsupported.
 
 ### **7.3 Shared references**
 
@@ -569,6 +584,15 @@ static mut Nodes: Atomic[u64] = 0
 Static initializers are required to be compile-time values, keeping program startup deterministic and avoiding hidden initialization functions for lookup tables.
 
 V1 also supports explicit alignment, custom native sections, mutability, and thread-local static storage.
+
+### 10.1 Zero-initialized statics (Lanner 4.1)
+
+A `static mut` of an integer scalar or a fixed-size array of integers may omit the initializer entirely:
+
+static mut TTK: [524288]u64
+static mut Counter: i64
+
+The storage is zero-filled and placed in .bss, so multi-megabyte shared tables cost no binary size and need no giant literal in the source. Every thread of the process sees the same storage (this is the intended way to share large mutable tables between `Thread.spawn` workers; previously such tables required a linked C object). Initializer-less statics are rejected on immutable `static`, on non-integer element types, and on non-array non-integer scalars, because those have no meaningful shared zero value in the checker's contract.
 
 ## **11. C FFI**
 
@@ -1394,7 +1418,7 @@ Use the safe core by default, make expensive or dangerous operations explicit, a
 
 ## **30. VERSION 1 IN ONE SENTENCE**
 
-Lanner 3.0.0 is a general-purpose, LLVM-native, ownership-safe language with a strong low-level escape hatch and a broad V1 runtime/toolchain surface; the next major milestone is replacing the remaining C++ compiler implementation with a fully bootstrapped Lanner compiler.
+Lanner 4.0.0 is a general-purpose, LLVM-native, ownership-safe language with a strong low-level escape hatch and a broad V1 runtime/toolchain surface; the next major milestone is replacing the remaining C++ compiler implementation with a fully bootstrapped Lanner compiler.
 
 Welcome to Lanner.
 

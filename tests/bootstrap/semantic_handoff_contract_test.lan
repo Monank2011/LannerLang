@@ -1,0 +1,311 @@
+# Versioned semantic-handoff contract test. It validates the frontend adapter's frozen snapshot,
+# dense semantic IDs, source spans, binding records, type links, corruption rejection, and invalidation.
+import "../../selfhost/frontend/parser.lan"
+import "../../selfhost/frontend/lexer.lan" as lex
+import "../../selfhost/frontend/diag.lan"
+import "../../selfhost/frontend/comptime.lan"
+import "../../selfhost/frontend/decls.lan"
+import "../../selfhost/frontend/exprcheck.lan"
+import "../../selfhost/frontend/bodycheck.lan"
+import "../../selfhost/backend/interface.lan"
+import "../../selfhost/backend/typed_ast.lan"
+import "../../selfhost/backend/semantic_model.lan"
+import "../../selfhost/backend/semantic_handoff.lan"
+import "../../selfhost/backend/llvm_scalar.lan"
+
+failSemantic(message: string) i32:
+    writeRaw("FAIL semantic handoff: ")
+    writeRaw(message)
+    writeByteRaw(10)
+    return 1
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if !ev.failed:
+        checkStaticInitializerTypes(&mut ps, &mut ev, &reg)
+    if !ev.failed:
+        checkSimpleFunctionBodies(&mut ps, &mut ev, &reg)
+    if ev.failed:
+        writeRaw("fixture rejected by frontend: ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 1
+
+    table = buildBackendTypeTable(&mut ps)
+    if !validateBackendTypeTable(&mut ps, &table) || !table.complete:
+        return failSemantic("fixture has invalid or incomplete ABI 2 types")
+    declSlots: []i64 = []i64
+    for k in 0..table.sourceNodeCount:
+        declSlots.push(-1)
+    for fnIndex in 0..reg.functions.len():
+        if !scalarCheckFunction(&mut ps, &reg, &table, reg.functions[fnIndex], &mut declSlots):
+            return failSemantic("scalar preflight failed for valid fixture")
+    if !scalarValidateBindingIdentityTable(&mut ps, &reg, &table):
+        return failSemantic("Pass 17 binding map failed before semantic handoff")
+
+    module: SemanticModule = buildSemanticModule(&mut ps, &table)
+    if !validateSemanticModuleShape(&module):
+        return failSemantic("builder returned malformed semantic module")
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("fresh semantic module did not validate against source")
+    if module.abiVersion != SEMANTIC_HANDOFF_VERSION || module.sourceNodeCount != table.sourceNodeCount:
+        return failSemantic("wrong version or source node count")
+    if module.types.len() == 0 || module.symbols.len() < 4:
+        return failSemantic("expected explicit type and symbol records")
+    if module.regions.len() < 2 || module.borrowFacts.len() != module.sourceNodeCount || module.borrowSummaries.len() != 1:
+        return failSemantic("missing semantic lifetime regions, borrow facts, or reference parameter summary")
+    summarySeen: bool = false
+    for summaryIndex in 0..module.borrowSummaries.len():
+        if module.borrowSummaries[summaryIndex].parameterIndex == 0 && module.borrowSummaries[summaryIndex].borrowKind == SEM_BORROW_EXCLUSIVE && module.borrowSummaries[summaryIndex].originKind == SEM_BORROW_ORIGIN_CALLER && module.borrowSummaries[summaryIndex].escapePolicy == SEM_BORROW_ESCAPE_NONESCAPE_REQUIRED && module.borrowSummaries[summaryIndex].returnOriginParameterIndex == -1:
+            summarySeen = true
+    if !summarySeen:
+        return failSemantic("reference parameter contract has incorrect mode, origin, or escape policy")
+    validatedSummary: i32 = -1
+    for summaryIndex2 in 0..module.borrowSummaries.len():
+        if module.borrowSummaries[summaryIndex2].bodyValidationStatus == 1:
+            validatedSummary = summaryIndex2 as i32
+    if validatedSummary < 0:
+        return failSemantic("supported reference parameter body did not earn validated status")
+
+    hasMain: bool = false
+    hasParameter: bool = false
+    hasLocal: bool = false
+    hasRange: bool = false
+    hasTypedReference: bool = false
+    hasSourceSpan: bool = false
+    for symIndex in 0..module.symbols.len():
+        sym: usize = symIndex
+        if semanticTextEquals(&module, module.symbols[sym].nameId, "main") && module.symbols[sym].kind == SEM_SYMBOL_FUNCTION && module.symbols[sym].resultTypeId >= 0:
+            hasMain = true
+        if module.symbols[sym].kind == SEM_SYMBOL_PARAMETER:
+            hasParameter = true
+        if module.symbols[sym].kind == SEM_SYMBOL_LOCAL:
+            hasLocal = true
+        if module.symbols[sym].kind == SEM_SYMBOL_RANGE:
+            hasRange = true
+        if module.symbols[sym].sourceLine > 0 && module.symbols[sym].sourceCol > 0:
+            hasSourceSpan = true
+    for nodeIndex in 0..module.nodeFacts.len():
+        if module.nodeFacts[nodeIndex].typeState == 1 && module.nodeFacts[nodeIndex].typeId >= 0:
+            hasTypedReference = true
+    if !hasMain || !hasParameter || !hasLocal || !hasRange || !hasTypedReference || !hasSourceSpan:
+        return failSemantic("missing function/parameter/local/range/type/source-span information")
+
+    # Corrupt the ABI version, type ID, symbol name reference, nested type link, and binding ID.
+    savedVersion: i32 = module.abiVersion
+    module.abiVersion = 99
+    if validateSemanticModuleShape(&module):
+        return failSemantic("unknown semantic handoff version accepted")
+    module.abiVersion = savedVersion
+    if !validateSemanticModuleShape(&module):
+        return failSemantic("restored semantic version rejected")
+
+    resolvedNode: i32 = -1
+    for nodeIndex2 in 0..module.nodeFacts.len():
+        if module.nodeFacts[nodeIndex2].typeState == 1 && resolvedNode < 0:
+            resolvedNode = nodeIndex2 as i32
+    if resolvedNode < 0:
+        return failSemantic("fixture lacks a resolved expression")
+    savedSemType: i32 = module.nodeFacts[resolvedNode as usize].typeId
+    module.nodeFacts[resolvedNode as usize].typeId = module.types.len() as i32
+    if validateSemanticModuleShape(&module):
+        return failSemantic("out-of-range semantic type ID accepted")
+    module.nodeFacts[resolvedNode as usize].typeId = savedSemType
+
+    if module.symbols.len() == 0:
+        return failSemantic("symbol records are empty")
+    savedNameId: i32 = module.symbols[0].nameId
+    module.symbols[0].nameId = -1
+    if validateSemanticModuleShape(&module):
+        return failSemantic("invalid symbol name reference accepted")
+    module.symbols[0].nameId = savedNameId
+
+    if module.types.len() > 0:
+        savedChild: i32 = module.types[0].firstChildTypeId
+        module.types[0].firstChildTypeId = module.types.len() as i32
+        if validateSemanticModuleShape(&module):
+            return failSemantic("out-of-range nested type link accepted")
+        module.types[0].firstChildTypeId = savedChild
+
+        # A sibling cycle can exist even when no first-child walk reaches it.
+        cycleType: usize = module.types.len() - 1
+        savedSibling: i32 = module.types[cycleType].nextSiblingTypeId
+        module.types[cycleType].nextSiblingTypeId = cycleType as i32
+        if validateSemanticModuleShape(&module):
+            return failSemantic("cyclic semantic type sibling link accepted")
+        module.types[cycleType].nextSiblingTypeId = savedSibling
+
+    if module.sourceStringOffsets.len() > 0:
+        savedSourceOffset: usize = module.sourceStringOffsets[0]
+        module.sourceStringOffsets[0] = module.sourceStringBytes.len() + 1
+        if validateSemanticModuleShape(&module):
+            return failSemantic("out-of-range source string snapshot accepted")
+        module.sourceStringOffsets[0] = savedSourceOffset
+
+    # Declaration rows and uses must remain connected through stable semantic IDs.
+    savedDeclaredNode: i32 = module.symbols[0].sourceNodeId
+    savedDeclaredId: i32 = module.nodeFacts[savedDeclaredNode as usize].declaredSymbolId
+    module.nodeFacts[savedDeclaredNode as usize].declaredSymbolId = -1
+    if validateSemanticModuleShape(&module):
+        return failSemantic("missing symbol declaration back-reference accepted")
+    module.nodeFacts[savedDeclaredNode as usize].declaredSymbolId = savedDeclaredId
+
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored snapshot no longer validates")
+
+    # Version 2 lifetime and borrow contract corruption must be rejected too.
+    savedRegion: i32 = module.symbols[0].lifetimeRegionId
+    module.symbols[0].lifetimeRegionId = module.regions.len() as i32
+    if validateSemanticModuleShape(&module):
+        return failSemantic("out-of-range symbol lifetime region accepted")
+    module.symbols[0].lifetimeRegionId = savedRegion
+    if !validateSemanticModuleShape(&module):
+        return failSemantic("restored symbol lifetime region rejected")
+    savedSummaryKind: i32 = module.borrowSummaries[0].borrowKind
+    module.borrowSummaries[0].borrowKind = SEM_BORROW_NONE
+    if validateSemanticModuleShape(&module):
+        return failSemantic("corrupt borrow summary mode accepted")
+    module.borrowSummaries[0].borrowKind = savedSummaryKind
+    if !validateSemanticModuleShape(&module):
+        return failSemantic("restored borrow summary rejected")
+    savedBodyStatus: i32 = module.borrowSummaries[validatedSummary as usize].bodyValidationStatus
+    if savedBodyStatus != 1:
+        return failSemantic("expected a body-validated reference summary")
+    module.borrowSummaries[validatedSummary as usize].bodyValidationStatus = 0
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("downgraded borrow-body proof was accepted")
+    module.borrowSummaries[validatedSummary as usize].bodyValidationStatus = savedBodyStatus
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored body-validation proof rejected")
+    savedParameterIndex: i32 = module.borrowSummaries[0].parameterIndex
+    module.borrowSummaries[0].parameterIndex = savedParameterIndex + 1
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("wrong-but-in-range borrow parameter position accepted")
+    module.borrowSummaries[0].parameterIndex = savedParameterIndex
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored borrow parameter position rejected")
+    scopedLocalSymbol: i32 = -1
+    alternateRegion: i32 = -1
+    for symIndex2 in 0..module.symbols.len():
+        if module.symbols[symIndex2].kind == SEM_SYMBOL_LOCAL && module.symbols[symIndex2].ownerSymbolId >= 0 && scopedLocalSymbol < 0:
+            for regionIndex2 in 1..module.regions.len():
+                if module.regions[regionIndex2].ownerFunctionSymbolId == module.symbols[symIndex2].ownerSymbolId && module.regions[regionIndex2].id != module.symbols[symIndex2].lifetimeRegionId:
+                    scopedLocalSymbol = symIndex2 as i32
+                    alternateRegion = regionIndex2 as i32
+                    break
+    if scopedLocalSymbol >= 0 && alternateRegion >= 0:
+        localIndex: usize = scopedLocalSymbol as usize
+        savedLifetimeRegion: i32 = module.symbols[localIndex].lifetimeRegionId
+        module.symbols[localIndex].lifetimeRegionId = alternateRegion
+        if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failSemantic("wrong-but-in-range local lifetime region accepted")
+        module.symbols[localIndex].lifetimeRegionId = savedLifetimeRegion
+        if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failSemantic("restored local lifetime region rejected")
+    else:
+        return failSemantic("fixture lacks a nested-scope symbol and alternate region")
+    originFactNode: i32 = -1
+    for bfIndex in 0..module.borrowFacts.len():
+        if module.borrowFacts[bfIndex].originSymbolId >= 0 && originFactNode < 0:
+            originFactNode = bfIndex as i32
+    if originFactNode < 0:
+        return failSemantic("fixture lacks an origin-bearing borrow fact")
+    originFactSlot: usize = originFactNode as usize
+    savedOriginSymbol: i32 = module.borrowFacts[originFactSlot].originSymbolId
+    module.borrowFacts[originFactSlot].originSymbolId = (savedOriginSymbol + 1) % (module.symbols.len() as i32)
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("wrong but in-range borrow origin accepted")
+    module.borrowFacts[originFactSlot].originSymbolId = savedOriginSymbol
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored borrow origin rejected")
+
+    # Mutating parser AST structure or semantic annotations invalidates the snapshot, even if node
+    # counts stay constant. Restore every mutation and prove the snapshot validates again.
+    savedLine: i32 = ps.nodes[ps.root as usize].line
+    ps.nodes[ps.root as usize].line = savedLine + 1
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("in-place AST mutation did not invalidate snapshot")
+    ps.nodes[ps.root as usize].line = savedLine
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored AST rejected unexpectedly")
+
+    savedTypeNode: i32 = ps.nodeTypeByNode[resolvedNode as usize]
+    ps.nodeTypeByNode[resolvedNode as usize] = ps.root
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("type annotation mutation did not invalidate snapshot")
+    ps.nodeTypeByNode[resolvedNode as usize] = savedTypeNode
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored type annotation rejected unexpectedly")
+
+    savedBinding: i32 = -1
+    savedBindingNode: i32 = -1
+    for nodeIndex3 in 0..ps.nodeBindingByNode.len():
+        if ps.nodeBindingByNode[nodeIndex3] >= 0 && savedBindingNode < 0:
+            savedBindingNode = nodeIndex3 as i32
+            savedBinding = ps.nodeBindingByNode[nodeIndex3]
+    if savedBindingNode >= 0:
+        ps.nodeBindingByNode[savedBindingNode as usize] = -1
+        if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failSemantic("binding owner mutation did not invalidate snapshot")
+        ps.nodeBindingByNode[savedBindingNode as usize] = savedBinding
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("fully restored snapshot rejected")
+
+    # Valid-range but wrong symbol IDs and normalized expression classifications are stale too.
+    semanticUseNode: i32 = -1
+    for nodeIndex4 in 0..module.nodeFacts.len():
+        if module.nodeFacts[nodeIndex4].symbolId >= 0 && semanticUseNode < 0 && ps.nodeBindingByNode[nodeIndex4] >= 0:
+            semanticUseNode = nodeIndex4 as i32
+    if semanticUseNode >= 0 && module.symbols.len() > 1:
+        useSlot: usize = semanticUseNode as usize
+        savedUseSymbol: i32 = module.nodeFacts[useSlot].symbolId
+        module.nodeFacts[useSlot].symbolId = (savedUseSymbol + 1) % (module.symbols.len() as i32)
+        if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failSemantic("wrong but in-range semantic symbol accepted")
+        module.nodeFacts[useSlot].symbolId = savedUseSymbol
+    semanticExprNode: i32 = -1
+    for nodeIndex5 in 0..module.nodeFacts.len():
+        if module.nodeFacts[nodeIndex5].isValueExpression && semanticExprNode < 0:
+            semanticExprNode = nodeIndex5 as i32
+    if semanticExprNode >= 0:
+        exprSlot: usize = semanticExprNode as usize
+        savedIsValue: bool = module.nodeFacts[exprSlot].isValueExpression
+        module.nodeFacts[exprSlot].isValueExpression = false
+        if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+            return failSemantic("corrupted semantic expression classification accepted")
+        module.nodeFacts[exprSlot].isValueExpression = savedIsValue
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("semantic facts were not fully restored")
+
+    # A source-consistent but corrupted semantic symbol must also be rejected by adapter validation.
+    savedCol: i32 = module.symbols[0].sourceCol
+    module.symbols[0].sourceCol = savedCol + 1
+    if validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("corrupt source span accepted")
+    module.symbols[0].sourceCol = savedCol
+    if !validateSemanticModuleAgainstParser(&mut ps, &table, &module):
+        return failSemantic("restored source span rejected")
+
+    writeRaw("semantic handoff v4: PASS types=")
+    writeIntRaw(module.types.len() as i64)
+    writeRaw(" symbols=")
+    writeIntRaw(module.symbols.len() as i64)
+    writeRaw(" nodes=")
+    writeIntRaw(module.nodeFacts.len() as i64)
+    writeRaw(" stale/corrupt snapshots rejected")
+    writeByteRaw(10)
+    return 0

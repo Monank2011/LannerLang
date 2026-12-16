@@ -1,0 +1,86 @@
+# Pass 89: bounded SourceCFG cleanup-count plan probe for selected runtime fixtures.
+# The graph annotations are explicit synthetic ownership facts; they are deliberately NOT
+# claimed to come from the production BodyGuard plan until a general source visitor is connected.
+import "source_cfg.lan"
+import "text.lan"
+
+sourceCFGEmitPlanCount(label: string, cfg: &mut SourceCFG, exitNodeId: i32) bool:
+    if !sourceCFGFinalize(cfg) || !sourceCFGMarkCoverageComplete(cfg, true):
+        return false
+    plan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(cfg)
+    if !plan.validated || plan.predictions.len() != 1 || plan.predictions[0].exitNodeId != exitNodeId || !plan.predictions[0].validated:
+        return false
+    predicted: i32 = plan.predictions[0].predictedDropCount
+    writeRaw("PLAN_COUNT|")
+    writeRaw(label)
+    writeRaw("|")
+    writeIntRaw(predicted as i64)
+    writeByteRaw(10)
+    return true
+
+sourceCFGBuildLinearPlan(dropCount: i32) SourceCFG:
+    cfg: SourceCFG = sourceCFGEmpty()
+    cfg.entryNode = 0
+    sourceCFGAddNode(&mut cfg, 1000, 0, true)
+    sourceCFGAddNode(&mut cfg, 1001, 1, true)
+    sourceCFGAddNode(&mut cfg, 1002, 2, true)
+    sourceCFGSetNodePlannedDrops(&mut cfg, 1, dropCount)
+    sourceCFGSetNodeExitKind(&mut cfg, 2, SOURCE_CFG_EXIT_RETURN)
+    sourceCFGAddEdge(&mut cfg, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut cfg, 1, 2, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    return cfg
+
+main() i32:
+    scope: SourceCFG = sourceCFGBuildLinearPlan(1)
+    if !sourceCFGEmitPlanCount("scope_drop.lan", &mut scope, 2):
+        writeRaw("FAIL: scope exit cleanup prediction")
+        writeByteRaw(10)
+        return 1
+
+    rebind: SourceCFG = sourceCFGEmpty()
+    rebind.entryNode = 0
+    for i in 0..4:
+        sourceCFGAddNode(&mut rebind, 1100 + i, i, true)
+    sourceCFGSetNodePlannedDrops(&mut rebind, 1, 1)
+    sourceCFGSetNodePlannedDrops(&mut rebind, 2, 1)
+    sourceCFGSetNodeExitKind(&mut rebind, 3, SOURCE_CFG_EXIT_RETURN)
+    sourceCFGAddEdge(&mut rebind, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut rebind, 1, 2, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut rebind, 2, 3, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    if !sourceCFGEmitPlanCount("rebind_drop.lan", &mut rebind, 3):
+        writeRaw("FAIL: owner rebind cleanup prediction")
+        writeByteRaw(10)
+        return 1
+
+    branch: SourceCFG = sourceCFGEmpty()
+    branch.entryNode = 0
+    for i in 0..4:
+        sourceCFGAddNode(&mut branch, 1200 + i, i, true)
+    sourceCFGSetNodePlannedDrops(&mut branch, 1, 1)
+    sourceCFGSetNodePlannedDrops(&mut branch, 2, 1)
+    sourceCFGSetNodePlannedDrops(&mut branch, 3, 1)
+    sourceCFGSetNodeExitKind(&mut branch, 3, SOURCE_CFG_EXIT_RETURN)
+    sourceCFGAddEdge(&mut branch, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branch, 0, 2, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branch, 1, 3, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branch, 2, 3, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    if !sourceCFGEmitPlanCount("branch_rebind_drop.lan", &mut branch, 3):
+        writeRaw("FAIL: branch rebind cleanup prediction")
+        writeByteRaw(10)
+        return 1
+
+    transfer: SourceCFG = sourceCFGBuildLinearPlan(1)
+    if !sourceCFGEmitPlanCount("owner_transfer_drop.lan", &mut transfer, 2):
+        writeRaw("FAIL: transferred-owner eventual drop prediction")
+        writeByteRaw(10)
+        return 1
+
+    ownedReturn: SourceCFG = sourceCFGBuildLinearPlan(1)
+    if !sourceCFGEmitPlanCount("owned_return_drop.lan", &mut ownedReturn, 2):
+        writeRaw("FAIL: owned-return eventual drop prediction")
+        writeByteRaw(10)
+        return 1
+
+    writeRaw("Pass 89 bounded source-CFG cleanup prediction probe: PASS")
+    writeByteRaw(10)
+    return 0

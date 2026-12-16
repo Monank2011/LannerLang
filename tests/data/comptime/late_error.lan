@@ -1,0 +1,4 @@
+comptime A = 1
+comptime B = 2
+comptime C = A / (B - 2)
+comptime D = 5

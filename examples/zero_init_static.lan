@@ -1,0 +1,39 @@
+# zero_init_static.lan - Lanner 4.1 zero-initialized statics.
+# A `static mut` of an integer scalar or fixed-size integer array may omit
+# the initializer: the storage is zero-filled in .bss and shared by every
+# thread of the process. This is the intended pure-Lanner replacement for
+# linked-C shared tables (for example a LazySMP transposition table).
+static mut TABLE_KEYS: [524288]u64
+static mut TABLE_DATA: [524288]u64
+static mut COUNTER: i64
+static mut Hits: Atomic[i64] = 0
+
+helper() void:
+    # write through the shared .bss tables from a spawned worker
+    TABLE_KEYS[524287] = 4242
+    TABLE_DATA[7] = 99
+    COUNTER = COUNTER + 5
+    Hits.fetchAdd(1)
+
+main() i32:
+    # zero-initialized on startup
+    ok: i64 = 0
+    if TABLE_KEYS[0] == 0 && TABLE_DATA[524287] == 0 && COUNTER == 0:
+        ok += 1
+    t: Thread = Thread.spawn(helper)
+    t.join()
+    # main thread sees the worker's writes: the storage is process-shared
+    if TABLE_KEYS[524287] == 4242:
+        ok += 1
+    if TABLE_DATA[7] == 99:
+        ok += 1
+    if COUNTER == 5:
+        ok += 1
+    if Hits.load() == 1:
+        ok += 1
+    writeRaw("zero_init_static ok=")
+    writeIntRaw(ok)
+    writeRaw("/5\n")
+    if ok == 5:
+        return 0
+    return 1

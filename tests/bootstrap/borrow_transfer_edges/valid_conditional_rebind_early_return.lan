@@ -1,0 +1,14 @@
+main() i32:
+    left: [2]i32 = [1, 2]
+    right: [2]i32 = [3, 4]
+    i: i32 = 1
+    choose: bool = i > 0
+    outer: EditView[i32] = left[:]
+    if choose:
+        inner: EditView[i32] = right[:]
+        outer = inner
+        return outer[0]
+    outer[0] = 9
+    value: i32 = outer[0]
+    left[0] = 10
+    return left[0] + value

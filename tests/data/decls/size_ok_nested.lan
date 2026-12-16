@@ -1,0 +1,3 @@
+comptime N = 4
+comptime M = N * 2
+S[a: [M]i32, b: [N]Result[[M]u8, i32], c: View[[N]u8]]

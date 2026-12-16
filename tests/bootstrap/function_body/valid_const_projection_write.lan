@@ -1,0 +1,5 @@
+Point[x: i32, y: i32]
+main() i32:
+    const p = Point[x: 20, y: 22]
+    p.x = 10
+    return p.x - 10

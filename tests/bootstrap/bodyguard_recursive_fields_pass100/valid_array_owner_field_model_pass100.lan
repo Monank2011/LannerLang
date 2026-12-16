@@ -1,0 +1,6 @@
+# Pass 100: the outer array allocation is known, but destruction multiplicity of fields
+# inside each runtime element is unknown until length-sensitive expansion is supported.
+LeafArray100[items: []i32]
+ArrayRoot100[items: []LeafArray100]
+OpaqueRoot100[next: &OpaqueRoot100]
+CycleValue100[child: CycleValue100]

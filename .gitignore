@@ -1,6 +1,7 @@
 # CMake and compiler build output
 build*/
 cmake-build*/
+dist-native/
 Testing/
 
 # Python packaging/cache output
@@ -12,3 +13,10 @@ __pycache__/
 *.zip
 *.tar.gz
 *.whl
+release-assets/
+linux-stage/
+windows-stage/
+source-stage/
+build-v4/
+build-v4-windows/
+build-native-seeded-bootstrap/

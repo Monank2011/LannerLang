@@ -1,0 +1,18 @@
+# Static float and bool globals: an f64 and a bool read, a negative f64 literal, and a `static mut`
+# float and bool written through their globals. If the write did not land, `acc` would still be 1.0
+# and the result would be 42 - 100 instead of 42.
+static ratio: f64 = 1.5
+static neg: f64 = -2.5
+static on: bool = true
+static off: bool = false
+static mut acc: f64 = 1.0
+static mut armed: bool = false
+
+main() i32:
+    acc = 2.0
+    armed = true
+    if off:
+        return 1
+    if !armed:
+        return 2
+    return (ratio * 28.0 + (acc - 2.0) * 100.0 + neg * -8.0 - 20.0) as i32

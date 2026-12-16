@@ -14,6 +14,8 @@ const std::unordered_map<std::string, TokenType> Lexer::keywords = {
     {"null", TokenType::Null},
     {"Ok", TokenType::Ok},
     {"Err", TokenType::Err},
+    {"Some", TokenType::Some},
+    {"take", TokenType::Take},
     {"for", TokenType::For},
     {"continue", TokenType::Continue},
     {"if", TokenType::If},
@@ -104,7 +106,9 @@ void Lexer::lexLineStart() {
             error("tabs are not allowed for indentation", line, column);
         }
 
-        if (peek() == '\0') return;
+        // A real NUL byte is not end of input; only isAtEnd() is. Treating it as EOF here
+        // returned without consuming anything, and tokenize() spun forever on it.
+        if (isAtEnd()) return;
         if (peek() == '#') {
             skipComment();
             if (isAtEnd()) return;
@@ -153,7 +157,7 @@ void Lexer::scanIdentifierOrKeyword() {
     addToken(it == keywords.end() ? TokenType::Identifier : it->second, text, startLine, startColumn);
 }
 
-// Lanner 3.0.0: `1_000_000`, `0xFF_FF`, `0b1010_0101` digit separators.
+// Lanner 4.0.0: `1_000_000`, `0xFF_FF`, `0b1010_0101` digit separators.
 static std::string stripSeparators(std::string text) {
     text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
     return text;
@@ -163,39 +167,78 @@ void Lexer::scanNumber() {
     const int startLine = line;
     const int startColumn = column;
     const size_t start = pos;
+    const auto isDigitAt = [&](int offset) {
+        return !isAtEnd() && std::isdigit(static_cast<unsigned char>(peek(offset))) != 0;
+    };
     if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
         advance(); advance();
         const size_t digits = pos;
-        while (!isAtEnd() && (std::isxdigit(static_cast<unsigned char>(peek())) ||
-                              (peek() == '_' && std::isxdigit(static_cast<unsigned char>(peek(1)))))) advance();
+        while (true) {
+            if (!isAtEnd() && std::isxdigit(static_cast<unsigned char>(peek()))) { advance(); continue; }
+            // `0xFF_FF` separators: only a real digit may follow the separator,
+            // so `0x_F` and `0xFF_` stay lexed as `0x` + separate identifiers
+            // (and `0x_` then fails "expected hexadecimal digits after 0x").
+            if (!isAtEnd() && peek() == '_' && std::isxdigit(static_cast<unsigned char>(peek(1)))) { advance(); continue; }
+            break;
+        }
         if (pos == digits) error("expected hexadecimal digits after 0x", startLine, startColumn);
+        if (!isAtEnd() && (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_')) {
+            error("unexpected character in number literal", line, column);
+        }
         addToken(TokenType::IntLiteral, stripSeparators(src.substr(start, pos - start)), startLine, startColumn);
         return;
     }
     if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
         advance(); advance();
         const size_t digits = pos;
-        while (!isAtEnd() && (peek() == '0' || peek() == '1' ||
-                              (peek() == '_' && (peek(1) == '0' || peek(1) == '1')))) advance();
+        while (true) {
+            if (!isAtEnd() && (peek() == '0' || peek() == '1')) { advance(); continue; }
+            if (!isAtEnd() && peek() == '_' && (peek(1) == '0' || peek(1) == '1')) { advance(); continue; }
+            break;
+        }
         if (pos == digits) error("expected binary digits after 0b", startLine, startColumn);
+        if (!isAtEnd() && (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_')) {
+            error("unexpected character in number literal", line, column);
+        }
         addToken(TokenType::IntLiteral, stripSeparators(src.substr(start, pos - start)), startLine, startColumn);
         return;
     }
-    while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
-                          (peek() == '_' && std::isdigit(static_cast<unsigned char>(peek(1)))))) advance();
+    while (true) {
+        if (isDigitAt(0)) { advance(); continue; }
+        // `1_000_000` separators: same rule — a separator is only a separator
+        // when a digit follows. `1_`, `1__0` and `1_.5` used to split into a
+        // number plus a stray identifier, producing confusing downstream
+        // parse errors instead of one clean lex error.
+        if (!isAtEnd() && peek() == '_' && isDigitAt(1)) { advance(); continue; }
+        break;
+    }
     bool isFloat = false;
-    if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peek(1)))) {
+    if (peek() == '.' && isDigitAt(1)) {
         isFloat = true;
         advance();
-        while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
-                              (peek() == '_' && std::isdigit(static_cast<unsigned char>(peek(1)))))) advance();
+        while (true) {
+            if (isDigitAt(0)) { advance(); continue; }
+            if (!isAtEnd() && peek() == '_' && isDigitAt(1)) { advance(); continue; }
+            break;
+        }
     }
     if (peek() == 'e' || peek() == 'E') {
         isFloat = true;
         advance();
         if (peek() == '+' || peek() == '-') advance();
         if (!std::isdigit(static_cast<unsigned char>(peek()))) error("malformed floating-point exponent", line, column);
-        while (!isAtEnd() && std::isdigit(static_cast<unsigned char>(peek()))) advance();
+        while (true) {
+            if (isDigitAt(0)) { advance(); continue; }
+            if (!isAtEnd() && peek() == '_' && isDigitAt(1)) { advance(); continue; }
+            break;
+        }
+    }
+    // A number immediately followed by identifier characters is malformed
+    // (`1_`, `1__0`, `0xFF_x`, `123abc`): instead of silently splitting into a
+    // number plus a stray identifier — which then produced confusing "expected
+    // ..." parse errors far from the real typo — reject it right here.
+    if (!isAtEnd() && (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_')) {
+        error("unexpected character in number literal", line, column);
     }
     addToken(isFloat ? TokenType::FloatLiteral : TokenType::IntLiteral,
              stripSeparators(src.substr(start, pos - start)), startLine, startColumn);
@@ -353,7 +396,16 @@ void Lexer::closeIndentsAtEOF() {
 }
 
 std::vector<Token> Lexer::tokenize() {
-    while (!isAtEnd()) scanToken();
+    while (!isAtEnd()) {
+        const size_t before = pos;
+        scanToken();
+        // Every scan must consume input. If one does not, report it and consume a byte so
+        // tokenize always terminates.
+        if (pos == before && !isAtEnd()) {
+            error("internal lexer error: no progress", line, column);
+            advance();
+        }
+    }
     closeIndentsAtEOF();
     addToken(TokenType::EOFToken, "", line, column);
     return tokens;

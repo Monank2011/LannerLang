@@ -1,0 +1,7 @@
+consume(value: Arena) void:
+    return
+
+main() i32:
+    arena = Arena.create(32)
+    consume(arena)
+    return 37

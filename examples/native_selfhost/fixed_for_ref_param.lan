@@ -1,0 +1,9 @@
+total(xs: &[4]i64) i64:
+    s: i64 = 0
+    for x in xs:
+        s += x
+    return s
+
+main() i32:
+    a: [4]i64 = [1, 2, 3, 4]
+    return total(&a) as i32

@@ -1,0 +1,6 @@
+static INITIAL: i32 = 7
+static NEXT: i64 = 2 as i64
+static FLAG: bool = 1 < 2
+
+main() i32:
+    return INITIAL

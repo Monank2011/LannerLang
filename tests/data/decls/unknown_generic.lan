@@ -1,0 +1,2 @@
+f(x: View[Nope]) i32:
+    return 0

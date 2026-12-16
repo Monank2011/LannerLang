@@ -36,6 +36,24 @@
 #else
 #include <errno.h>
 #include <pthread.h>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
+
+#if !defined(_WIN32)
+/* A runtime check that fails traps with SIGILL. Without a handler the process dies before libc flushes
+   its stdout buffer, so output printed before the failure is lost when stdout is a pipe or file. Flush
+   first, then re-raise with the default action so the exit status is unchanged. */
+static void lanner_trap_flush_stdout(int sig) {
+    fflush(NULL);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+__attribute__((constructor)) static void lanner_install_trap_flush(void) {
+    signal(SIGILL, lanner_trap_flush_stdout);
+}
+#endif
 #include <sched.h>
 #include <time.h>
 #include <sys/select.h>
@@ -177,6 +195,7 @@ static char* lanner_line_buffer(void) {
     return lanner_line_buf;
 }
 
+#if defined(_WIN32)
 const char* __lanner_stdin_read_line(void) {
     char *buf = lanner_line_buffer();
     for (;;) {
@@ -224,6 +243,84 @@ int __lanner_stdin_has_input(void) {
     return rc > 0 && FD_ISSET(fd, &set) ? 1 : 0;
 #endif
 }
+#else
+#include <errno.h>
+#include <sys/select.h>
+#include <unistd.h>
+
+/* One runtime-owned input buffer serves Stdin.hasInput and Stdin.readLine, so bytes already read from the
+   descriptor are never hidden from hasInput, and end of input is reported as no input instead of as an endless
+   stream of empty lines. Lines of any length are returned whole. */
+static unsigned char lanner_in_buf[65536];
+static size_t lanner_in_pos = 0;
+static size_t lanner_in_len = 0;
+static int lanner_in_eof = 0;
+
+/* Blocks until bytes arrive. Returns 0 at end of input. */
+static int lanner_in_fill(void) {
+    ssize_t n;
+    if (lanner_in_eof) return 0;
+    do {
+        n = read(STDIN_FILENO, lanner_in_buf, sizeof lanner_in_buf);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        lanner_in_eof = 1;
+        return 0;
+    }
+    lanner_in_pos = 0;
+    lanner_in_len = (size_t)n;
+    return 1;
+}
+
+int __lanner_stdin_has_input(void) {
+    fd_set set;
+    struct timeval tv;
+    if (lanner_in_pos < lanner_in_len) return 1;
+    if (lanner_in_eof) return 0;
+    FD_ZERO(&set);
+    FD_SET(STDIN_FILENO, &set);
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    if (select(STDIN_FILENO + 1, &set, NULL, NULL, &tv) <= 0) return 0;
+    /* Readable means bytes or end of input. Reading tells them apart. */
+    return lanner_in_fill();
+}
+
+const char* __lanner_stdin_read_line(void) {
+    size_t len = 0;
+    char *buf = lanner_line_buffer();
+    for (;;) {
+        unsigned char *start;
+        unsigned char *nl;
+        size_t avail, take;
+        if (lanner_in_pos >= lanner_in_len && !lanner_in_fill()) break;
+        start = lanner_in_buf + lanner_in_pos;
+        avail = lanner_in_len - lanner_in_pos;
+        nl = (unsigned char*)memchr(start, '\n', avail);
+        take = nl ? (size_t)(nl - start) : avail;
+        if (len + take + 1 > lanner_line_cap) {
+            size_t cap = lanner_line_cap;
+            char *grown;
+            while (len + take + 1 > cap) cap *= 2;
+            grown = (char*)realloc(lanner_line_buf, cap);
+            if (!grown) abort();
+            lanner_line_buf = grown;
+            lanner_line_cap = cap;
+            buf = grown;
+        }
+        memcpy(buf + len, start, take);
+        len += take;
+        lanner_in_pos += take;
+        if (nl) {
+            lanner_in_pos++;
+            break;
+        }
+    }
+    while (len > 0 && buf[len - 1] == '\r') len--;
+    buf[len] = '\0';
+    return buf;
+}
+#endif
 
 uint64_t __lanner_clock_monotonic_nanos(void) {
 #if defined(_WIN32)
@@ -1760,6 +1857,7 @@ char*copy=strdup(path);if(!copy)return out;char*ctx=NULL;for(char*t=strtok_r(cop
 #endif
 out[0]=0;return out;}
 int64_t __lanner_string_parse_i64(const char*s){if(!s)return 0;char*e=NULL;long long v=strtoll(s,&e,0);return(e==s)?0:(int64_t)v;}
+double __lanner_parse_f64_range(const unsigned char*p,int64_t start,int64_t len){if(!p||len<=0)return 0.0;char small[64];char*buf=len<(int64_t)sizeof small?small:(char*)malloc((size_t)len+1);if(!buf)return 0.0;memcpy(buf,p+start,(size_t)len);buf[len]=0;char*e=NULL;double v=strtod(buf,&e);if(e==buf)v=0.0;if(buf!=small)free(buf);return v;}
 double __lanner_string_parse_f64(const char*s){if(!s)return 0.0;char*e=NULL;double v=strtod(s,&e);return(e==s)?0.0:v;}
 int __lanner_string_contains(const char*a,const char*b){return a&&b&&strstr(a,b)?1:0;}
 int __lanner_string_startsWith(const char*a,const char*b){if(!a||!b)return 0;size_t n=strlen(b);return strncmp(a,b,n)==0;}
@@ -2741,3 +2839,21 @@ uint32_t __lanner_accel_blas_available(void){
 #endif
 }
 const char* __lanner_accel_backend(void){if(__lanner_accel_cuda_available())return "cuda";if(__lanner_accel_rocm_available())return "rocm";if(__lanner_accel_metal_available())return "metal";if(__lanner_accel_blas_available())return "cpu-blas";return "cpu";}
+
+/* Dynamic-array reserve(n): exact capacity n when n exceeds the current capacity; never shrinks.
+   The array struct is { data, len, cap, arena }. Heap arrays (no arena) grow with realloc. Arena-owned data
+   is copied into a fresh heap block, which the arena does not free and the program never needs to. */
+void __lanner_array_reserve(void *slot, int64_t elem, int64_t n) {
+    struct { void *data; int64_t len; int64_t cap; void *arena; } *a = slot;
+    if (n <= a->cap) return;
+    void *fresh;
+    if (a->arena == NULL) {
+        fresh = realloc(a->data, (size_t)(n * elem));
+    } else {
+        fresh = malloc((size_t)(n * elem));
+        if (fresh && a->len > 0) memcpy(fresh, a->data, (size_t)(a->len * elem));
+    }
+    if (!fresh) abort();
+    a->data = fresh;
+    a->cap = n;
+}

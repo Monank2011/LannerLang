@@ -1,0 +1,17 @@
+choose(values: View[i32]) View[i32]:
+    alias: View[i32] = values
+    for i in 0..2:
+        if i == 0:
+            alias = values[:]
+        else:
+            alias = values
+        if i == 1:
+            return alias
+    return alias
+
+main() i32:
+    values: [1]i32 = [67]
+    view: View[i32] = values[:]
+    selected: View[i32] = choose(view)
+    printInt(selected[0] as i64)
+    return selected[0] - 67

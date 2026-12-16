@@ -1,0 +1,6 @@
+make_view() View[i32]:
+    values: [2]i32 = [3, 4]
+    return values[:]
+
+main() i32:
+    return 0

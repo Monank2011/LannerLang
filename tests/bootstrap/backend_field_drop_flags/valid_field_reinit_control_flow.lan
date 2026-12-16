@@ -1,0 +1,42 @@
+Payload[items: []i32, arena: Arena]
+Owner[payload: Payload, left: Arena, right: Arena]
+
+branchReinitialize(flag: bool) i32:
+    value = Owner[payload: Payload[items: [1, 2, 3], arena: Arena.create(64)], left: Arena.create(32), right: Arena.create(48)]
+    if flag:
+        value.payload.items = [4, 5, 6, 7]
+        value.left = Arena.create(24)
+        return 10
+    else:
+        value.payload.items = [8, 9]
+        value.right = Arena.create(16)
+        return 11
+
+loopReinitialize() i32:
+    value = Owner[payload: Payload[items: [1, 2], arena: Arena.create(64)], left: Arena.create(32), right: Arena.create(48)]
+    i = 0
+    while i < 4:
+        if i == 0:
+            value.payload.items = [3, 4, 5]
+            i = i + 1
+            continue
+        if i == 1:
+            value.right = Arena.create(16)
+            i = i + 1
+            continue
+        value.left = Arena.create(24)
+        value.payload.items = [6, 7, 8, 9]
+        if i == 2:
+            break
+        i = i + 1
+    return 12
+
+trapPathProbe(flag: bool) i32:
+    value = Owner[payload: Payload[items: [1, 2], arena: Arena.create(64)], left: Arena.create(32), right: Arena.create(48)]
+    if flag:
+        trap()
+    value.payload.items = [10, 11, 12]
+    return 13
+
+main() i32:
+    return branchReinitialize(true) + branchReinitialize(false) + loopReinitialize() + trapPathProbe(false)

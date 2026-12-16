@@ -1,0 +1,7 @@
+count(xs: &[]i32) usize:
+    return xs.len()
+
+main() i32:
+    xs: []i32 = []i32
+    xs.push(3)
+    return count(&xs) as i32

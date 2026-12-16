@@ -1,0 +1,18 @@
+touch(x: &mut i32) void:
+    x = x + 1
+
+helper(x: i32) i32:
+    local: i32 = x + 3
+    return local
+
+main() i32:
+    sum: i32 = helper(12)
+    if true:
+        shadow: i32 = sum + 4
+        sum = shadow
+    for i in 0..2:
+        sum = sum + i
+    scratch: i32 = 3
+    touch(&mut scratch)
+    scratch = scratch - 1
+    return sum

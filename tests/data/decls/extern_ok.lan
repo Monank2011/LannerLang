@@ -1,0 +1,2 @@
+extern a(p: *mut i32, s: string, f: fn()i32, n: u128, d: f64, b: bool) void
+extern b() i64

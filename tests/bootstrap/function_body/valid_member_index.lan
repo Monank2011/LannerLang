@@ -1,0 +1,25 @@
+Point[x: i32, y: i32]
+enum Color:
+    Red
+    Blue
+
+getX(p: &Point) i32:
+    return p.x
+
+getItem(xs: [3]i32, i: usize) i32:
+    return xs[i]
+
+getChar(s: string, i: usize) u8:
+    return s[i]
+
+getView(v: View[i32], i: usize) i32:
+    return v[i]
+
+getNested(ps: [2]Point) i32:
+    return ps[1].x
+
+getColor() Color:
+    return Color.Red
+
+main() i32:
+    return 0

@@ -1,0 +1,7 @@
+work(x: i32) void:
+    return
+
+main() i32:
+    t: Thread = Thread.spawn(work)
+    t.join()
+    return 42

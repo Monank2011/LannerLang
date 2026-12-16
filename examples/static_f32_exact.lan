@@ -1,0 +1,7 @@
+# An f32 static whose literal is exact in float (1.5), read through a local and widened to f64:
+# 1.5 * 28.0 = 42. An inexact f32 literal such as 0.1 is not used here, because LLVM rejects it.
+static ratio: f32 = 1.5
+
+main() i32:
+    x: f32 = ratio
+    return (x as f64 * 28.0) as i32

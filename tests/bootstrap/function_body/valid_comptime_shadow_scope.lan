@@ -1,0 +1,9 @@
+main() i32:
+    comptime FLAG = 3 < 4
+    if true:
+        comptime FLAG = 5 < 4
+        if FLAG:
+            return 2
+    if FLAG:
+        return 0
+    return 1

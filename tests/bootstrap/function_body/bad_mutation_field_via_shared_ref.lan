@@ -1,0 +1,7 @@
+S[items: []i32]
+
+f(s: &S) void:
+    s.items.push(1)
+
+main() i32:
+    return 0

@@ -1,0 +1,5 @@
+Point[x: i32, y: i32]
+main() i32:
+    ps: [2]Point = [Point[x: 10, y: 20], Point[x: 30, y: 40]]
+    ps[1].x = ps[0].y
+    return ps[1].x - 20

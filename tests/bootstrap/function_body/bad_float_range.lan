@@ -1,0 +1,4 @@
+main() i32:
+    for i in 0.0..2.0:
+        pass
+    return 0

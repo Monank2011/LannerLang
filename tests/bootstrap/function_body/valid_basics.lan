@@ -1,0 +1,25 @@
+add(a: i32, b: i32) i32:
+    sum: i32 = a + b
+    return sum
+
+asBool(value: i32) bool:
+    return value > 0
+
+main() i32:
+    small: u8 = 3
+    larger: u8 = small + 4
+    if asBool(larger as i32):
+        return add(larger as i32, 35)
+    return 1
+
+choose(value: i32) i32:
+    if value > 0:
+        return value
+    else:
+        return 0
+
+loopOnce() i32:
+    count: i32 = 0
+    while count < 1:
+        count = count + 1
+    return count

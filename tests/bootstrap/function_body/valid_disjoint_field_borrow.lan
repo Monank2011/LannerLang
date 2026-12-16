@@ -1,0 +1,7 @@
+Pair[left: [3]i32, right: [3]i32]
+
+main() i32:
+    pair: Pair = Pair[left: [1, 2, 3], right: [4, 5, 6]]
+    view: View[i32] = pair.left[:]
+    pair.right[0] = 9
+    return view[0] - 1

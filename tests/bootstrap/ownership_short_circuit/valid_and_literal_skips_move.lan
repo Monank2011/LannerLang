@@ -1,0 +1,7 @@
+consume(values: []i32) bool:
+    return true
+
+main() i32:
+    values = [11, 22]
+    happened = false && consume(values)
+    return values[0]

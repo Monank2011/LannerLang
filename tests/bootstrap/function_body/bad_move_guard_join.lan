@@ -1,0 +1,9 @@
+Point[x: i32, y: i32]
+
+consume(point: Point) void:
+    return
+
+main(flag: bool) i32:
+    point: Point = Point[x: 10, y: 20]
+    flag -> consume(point)
+    return point.x

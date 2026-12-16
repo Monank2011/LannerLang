@@ -1,0 +1,9 @@
+# Writing a field of a `static mut` struct through the static: `pr.b = 7` must land, so the exit code
+# is 7. A write that did not reach the global would leave the field at its initial 42.
+Pair[a: i64, b: i64]
+
+static mut pr: Pair = Pair[a: 1, b: 42]
+
+main() i32:
+    pr.b = 7
+    return pr.b as i32

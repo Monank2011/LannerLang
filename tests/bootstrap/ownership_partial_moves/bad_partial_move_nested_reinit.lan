@@ -1,0 +1,12 @@
+Leaf[data: []i32]
+Envelope[leaf: Leaf, marker: i32]
+
+consume(values: []i32) void:
+    return
+
+main() i32:
+    value = Envelope[leaf: Leaf[data: [4, 5]], marker: 9]
+    if true:
+        consume(value.leaf.data)
+        value.leaf.data = [6, 7]
+    return value.marker

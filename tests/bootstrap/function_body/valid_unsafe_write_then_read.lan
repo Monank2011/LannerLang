@@ -1,0 +1,7 @@
+main() i32:
+    n: usize = 4
+    raw: *mut u8 = allocAligned(n + 1, 8)
+    unsafe:
+        raw[0] = 65
+        y: u8 = raw[0]
+    return y as i32

@@ -1,0 +1,6 @@
+static mut Nodes: Atomic[u64] = 0
+
+main() i32:
+    a: u64 = Nodes.fetchAdd(5)
+    b: u64 = Nodes.fetchSub(2)
+    return (a + b + Nodes.load()) as i32

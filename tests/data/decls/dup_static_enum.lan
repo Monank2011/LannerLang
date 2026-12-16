@@ -1,0 +1,3 @@
+enum K:
+    A = 0
+static K: i32 = 1

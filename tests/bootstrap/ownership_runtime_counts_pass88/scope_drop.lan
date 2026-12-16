@@ -1,0 +1,3 @@
+main() i32:
+    arena = Arena.create(32)
+    return 17

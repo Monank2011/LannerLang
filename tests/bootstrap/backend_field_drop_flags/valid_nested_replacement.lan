@@ -1,0 +1,8 @@
+Inner[left: Arena, right: Arena]
+Outer[inner: Inner, tail: Arena]
+
+main() i32:
+    value = Outer[inner: Inner[left: Arena.create(64), right: Arena.create(128)], tail: Arena.create(256)]
+    value.inner = Inner[left: Arena.create(32), right: Arena.create(48)]
+    value.tail = Arena.create(512)
+    return 73

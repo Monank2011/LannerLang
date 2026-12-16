@@ -1,0 +1,8 @@
+P[x: i32, y: i32]
+
+add(ps: &mut []P) void:
+    p: P = P[x: 1, y: 2]
+    ps.push(p)
+
+main() i32:
+    return 0

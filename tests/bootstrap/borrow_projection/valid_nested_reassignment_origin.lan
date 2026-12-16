@@ -1,0 +1,17 @@
+Inner[chosen: View[i32], unrelated: View[i32]]
+Outer[inner: Inner, sibling: View[i32]]
+
+select(values: View[i32], replacement: View[i32]) View[i32]:
+    local: [2]i32 = [3, 4]
+    inner: Inner = Inner[chosen: values, unrelated: local[:]]
+    outer: Outer = Outer[inner: inner, sibling: local[:]]
+    outer.inner.chosen = replacement
+    return outer.inner.chosen
+
+main() i32:
+    first: [2]i32 = [17, 18]
+    second: [2]i32 = [29, 30]
+    firstView: View[i32] = first[:]
+    secondView: View[i32] = second[:]
+    selected: View[i32] = select(firstView, secondView)
+    return selected[0] - 29

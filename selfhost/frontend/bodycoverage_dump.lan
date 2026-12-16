@@ -1,0 +1,148 @@
+# Coverage census for the Lanner-written body checker. For one input file it prints
+#   COVERAGE <functions> <checked> <skipped> <extern> <inference-skipped> <rejected>
+# where `skipped` counts hosted functions whose bodies use a construct outside the checker's
+# supported subset (those bodies are NOT type-checked). The migration goal is skipped == 0.
+# Input path: LANNER_SELFHOST_INPUT.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+import "comptime.lan"
+import "decls.lan"
+import "exprcheck.lan"
+import "bodycheck.lan"
+
+# Blocker bits found in a skipped function body (each bit = "function contains this construct"):
+#   1 arrow guard `cond -> stmt`   2 unsafe block      4 comptime decl stmt   8 method/non-identifier call
+#  16 arena alloc                 32 Ok/Err literal   64 `is` match         128 operator outside the checked set
+# 256 unary/other expression form
+# 8 other method / non-identifier call, 512 pure query (len/isEmpty/capacity/string tests),
+# 1024 array mutation (push/pop/reserve)
+classifyMethodCall(ps: &mut Parser, callee: i32) i32:
+    if callee < 0 || ps.nodes[callee as usize].kind != NK_FieldAccess:
+        return 8
+    f: i32 = ps.nodes[callee as usize].s2
+    if strIs(ps, f, "len") || strIs(ps, f, "isEmpty") || strIs(ps, f, "capacity") || strIs(ps, f, "contains") || strIs(ps, f, "startsWith") || strIs(ps, f, "endsWith") || strIs(ps, f, "find") || strIs(ps, f, "equalsIgnoreCase"):
+        return 512
+    if strIs(ps, f, "push") || strIs(ps, f, "pop") || strIs(ps, f, "reserve"):
+        return 1024
+    return 8
+
+blockerMask(ps: &mut Parser, head: i32) i32:
+    mask: i32 = 0
+    cur: i32 = head
+    while cur >= 0:
+        n: usize = cur as usize
+        kind: i32 = ps.nodes[n].kind
+        if kind == NK_Guard:
+            mask = mask | 1
+        elif kind == NK_UnsafeBlock:
+            mask = mask | 2
+        elif kind == NK_ComptimeDecl:
+            mask = mask | 4
+        elif kind == NK_Call:
+            callee: i32 = ps.nodes[n].d
+            if callee < 0 || ps.nodes[callee as usize].kind != NK_Identifier:
+                mask = mask | classifyMethodCall(ps, callee)
+        elif kind == NK_ArenaAlloc:
+            mask = mask | 16
+        elif kind == NK_OkLit || kind == NK_ErrLit:
+            mask = mask | 32
+        elif kind == NK_IsMatch:
+            mask = mask | 64
+        elif kind == NK_BinaryOp:
+            op: i32 = ps.nodes[n].s1
+            if !isComparisonOp(ps, op) && !isArithmeticOp(ps, op) && !strIs(ps, op, "&&") && !strIs(ps, op, "||"):
+                mask = mask | 128
+        # Only node slots a..j hold child nodes (s0..s6 are string ids); Type nodes are inert.
+        if kind != NK_Type:
+            mask = mask | blockerMask(ps, ps.nodes[n].a)
+            mask = mask | blockerMask(ps, ps.nodes[n].b)
+            mask = mask | blockerMask(ps, ps.nodes[n].c)
+            mask = mask | blockerMask(ps, ps.nodes[n].d)
+            mask = mask | blockerMask(ps, ps.nodes[n].e)
+            mask = mask | blockerMask(ps, ps.nodes[n].f)
+            mask = mask | blockerMask(ps, ps.nodes[n].g)
+            mask = mask | blockerMask(ps, ps.nodes[n].h)
+            mask = mask | blockerMask(ps, ps.nodes[n].i)
+            mask = mask | blockerMask(ps, ps.nodes[n].j)
+        cur = ps.nodes[n].next
+    return mask
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if ev.failed:
+        return 1
+    checked: i64 = 0
+    skipped: i64 = 0
+    inferSkipped: i64 = 0
+    rejected: i64 = 0
+    externs: i64 = 0
+    for k in 0..reg.functions.len():
+        fnid: i32 = reg.functions[k]
+        flags: i32 = ps.nodes[fnid as usize].flags
+        if (flags & 1) != 0:
+            externs += 1
+        elif bodySimpleStmtChain(&mut ps, &reg, ps.nodes[fnid as usize].f):
+            checkOneSimpleBody(&mut ps, &mut ev, &reg, fnid)
+            if ev.bodyUnsupported:
+                inferSkipped += 1
+                ev.msg = newText()
+                msgSid(&mut ev, &mut ps, ps.nodes[fnid as usize].s0)
+                writeRaw("SKIPINF ")
+                textWrite(&ev.msg)
+                writeRaw(" line ")
+                writeIntRaw(ps.nodes[ev.unsupportedNode as usize].line as i64)
+                writeRaw(" kind ")
+                writeIntRaw(ps.nodes[ev.unsupportedNode as usize].kind as i64)
+                writeByteRaw(10)
+            else:
+                checked += 1
+            # A real type error in the input still counts as a checked body; keep counting, but
+            # report it: on a known-valid program every such error is a false reject.
+            if ev.failed && !ev.bodyUnsupported:
+                rejected += 1
+                writeRaw("REJECTED ")
+                textWrite(&ev.msg)
+                writeByteRaw(10)
+            ev.failed = false
+            ev.msg = newText()
+        else:
+            skipped += 1
+            m: i32 = blockerMask(&mut ps, ps.nodes[fnid as usize].f)
+            writeRaw("BLOCKERS ")
+            writeIntRaw(m as i64)
+            writeByteRaw(10)
+            ev.msg = newText()
+            msgSid(&mut ev, &mut ps, ps.nodes[fnid as usize].s0)
+            writeRaw("SKIPFN ")
+            textWrite(&ev.msg)
+            writeRaw(" ")
+            writeIntRaw(m as i64)
+            writeByteRaw(10)
+            ev.msg = newText()
+    writeRaw("COVERAGE ")
+    writeIntRaw(reg.functions.len() as i64)
+    writeRaw(" ")
+    writeIntRaw(checked)
+    writeRaw(" ")
+    writeIntRaw(skipped)
+    writeRaw(" ")
+    writeIntRaw(externs)
+    writeRaw(" ")
+    writeIntRaw(inferSkipped)
+    writeRaw(" ")
+    writeIntRaw(rejected)
+    writeByteRaw(10)
+    return 0

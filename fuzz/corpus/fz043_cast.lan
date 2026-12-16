@@ -1,0 +1,8 @@
+main() i32:
+    a: f64 = -1e300
+    x: i64 = a as i64
+    print(x)
+    y: f64 = -(-1e300)
+    z: i64 = y as i64
+    print(z)
+    return 0

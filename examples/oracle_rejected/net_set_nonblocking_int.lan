@@ -1,0 +1,4 @@
+main() i32:
+    s: Socket = Net.udpOpen()
+    ok: bool = Net.setNonblocking(s, 1)
+    return 42

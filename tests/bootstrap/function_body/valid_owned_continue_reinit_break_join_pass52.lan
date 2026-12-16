@@ -1,0 +1,15 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [9]
+    i: i32 = 0
+    while i < 2:
+        if i == 0:
+            values = [i]
+            i = i + 1
+            continue
+        else:
+            consume(values)
+            break
+    return 0

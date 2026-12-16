@@ -1,0 +1,7 @@
+main() i32:
+    values: []string = ["alpha", "beta"]
+    if values[0] != "alpha":
+        return 1
+    if values[1] != "beta":
+        return 2
+    return 0

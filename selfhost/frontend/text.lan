@@ -1,0 +1,36 @@
+# Lanner 4.0.0 self-hosted frontend: a growable text buffer for building diagnostics.
+# The semantic analysis stage builds messages that embed names and numbers, so it needs this.
+Text[bytes: []u8]
+
+newText() Text:
+    return Text[bytes: []u8]
+
+textStr(t: &mut Text, s: string):
+    for k in 0..stringLen(s):
+        t.bytes.push(s[k])
+
+textByte(t: &mut Text, b: u8):
+    t.bytes.push(b)
+
+textRange(t: &mut Text, src: &[]u8, start: usize, size: usize):
+    for k in 0..size:
+        t.bytes.push(src[start + k])
+
+textU64(t: &mut Text, v: u64):
+    if v >= 10:
+        textU64(t, v / 10)
+    t.bytes.push((48 + v % 10) as u8)
+
+# Signed decimal (handles i64 min through the unsigned magnitude).
+textInt(t: &mut Text, v: i64):
+    if v < 0:
+        t.bytes.push(45)
+        magnitude: u64 = v as u64
+        textU64(t, 0 - magnitude)
+    else:
+        textU64(t, v as u64)
+
+# Writes the buffer to stdout, one byte at a time.
+textWrite(t: &Text):
+    for k in 0..t.bytes.len():
+        writeByteRaw(t.bytes[k] as i64)

@@ -1,0 +1,9 @@
+# Regression: CValue contains an f64 field and is held in a dynamic array by
+# the Lanner-written comptime evaluator. Multiple declarations exercise push,
+# allocation sizing, and float bit formatting in the native LLVM backend.
+comptime INT_ONE = 1
+comptime INT_TWO = INT_ONE + 1
+comptime FLOAT_ONE = 1.5
+comptime FLOAT_TWO = FLOAT_ONE * 2.0
+main() i32:
+    return 0

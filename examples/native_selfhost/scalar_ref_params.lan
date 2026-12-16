@@ -1,0 +1,31 @@
+bump(v: &mut i64, by: i64) void:
+    v += by
+
+twice(v: &mut i64) void:
+    bump(&mut v, 1)
+    bump(&mut v, 2)
+
+addu(v: &mut u8) void:
+    v = v + 250 as u8
+
+swap(a: &mut i32, b: &mut i32) void:
+    t: i32 = a
+    a = b
+    b = t
+
+sum(v: &i32, w: &i32) i32:
+    return v + w
+
+main() i32:
+    x: i64 = 39
+    twice(&mut x)
+    x != 42 -> return 1
+    y: u8 = 10
+    addu(&mut y)
+    y != 4 -> return 2
+    p: i32 = 3
+    q: i32 = 9
+    swap(&mut p, &mut q)
+    p != 9 || q != 3 -> return 3
+    sum(&p, &q) != 12 -> return 4
+    return 0

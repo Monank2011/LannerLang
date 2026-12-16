@@ -1,0 +1,4 @@
+main() i32:
+    r: u8 = 1 << 3
+    print(r)
+    return 0

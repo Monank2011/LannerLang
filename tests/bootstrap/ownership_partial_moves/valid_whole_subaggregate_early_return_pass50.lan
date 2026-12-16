@@ -1,0 +1,18 @@
+Leaf[data: []i32, arena: Arena, marker: i32]
+Inner[leaf: Leaf, sibling: Arena, code: i32]
+Outer[inner: Inner, tail: Arena, tag: i32]
+
+consume(value: Inner) void:
+    return
+
+run(mode: i32) i32:
+    owner = Outer[inner: Inner[leaf: Leaf[data: [1, 2, 3], arena: Arena.create(32), marker: 17], sibling: Arena.create(64), code: 23], tail: Arena.create(128), tag: 31]
+    if mode == 0:
+        consume(owner.inner)
+        return owner.tag
+    consume(owner.inner)
+    owner.inner = Inner[leaf: Leaf[data: [9, 10, 11], arena: Arena.create(40), marker: 51], sibling: Arena.create(72), code: 53]
+    return owner.inner.leaf.marker
+
+main() i32:
+    return run(0)

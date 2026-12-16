@@ -1,0 +1,6 @@
+# Unary minus on runtime floating-point values must lower to fneg.
+main() i32:
+    x: f64 = 1.25
+    y: f64 = -x
+    z: f64 = y + 1.25
+    return z as i32

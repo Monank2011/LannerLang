@@ -1,0 +1,82 @@
+# Self-hosted simple function-body type-check gate. Input path: LANNER_SELFHOST_INPUT.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+import "comptime.lan"
+import "decls.lan"
+import "exprcheck.lan"
+import "bodycheck.lan"
+
+# Reusable semantic entry point for the native compiler's --check path. The
+# source passed here must already have imports expanded by module_loader.
+checkSource(src: []u8) i32:
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 0
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 0
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    recursiveFieldPaths: string = getEnv("LANNER_SELFHOST_RECURSIVE_FIELD_PATHS")
+    if !ev.failed && stringLen(recursiveFieldPaths) == 1 && recursiveFieldPaths[0] == 49:
+        return bodyGuardRecursiveFieldModelWriteMode(&mut ps, &reg)
+    if !ev.failed:
+        checkStaticInitializerTypes(&mut ps, &mut ev, &reg)
+    if !ev.failed:
+        checkSimpleFunctionBodies(&mut ps, &mut ev, &reg)
+    if ev.failed:
+        writeRaw("ERROR ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 0
+    complete: bool = ev.bodySkippedCount == 0 && ev.bodyInferenceSkippedCount == 0
+    quiet: string = getEnv("LANNER_SELFHOST_QUIET_OK")
+    report: string = getEnv("LANNER_SELFHOST_REPORT_COMPLETENESS")
+    if (stringLen(quiet) == 1 && quiet[0] == 49) || (stringLen(report) == 1 && report[0] == 49):
+        writeRaw("LANNER_CHECK_STATUS=")
+        if complete:
+            writeRaw("complete")
+        else:
+            writeRaw("partial")
+        writeRaw(";checked=")
+        writeIntRaw(ev.bodyCheckedCount as i64)
+        writeRaw(";skipped=")
+        writeIntRaw(ev.bodySkippedCount as i64)
+        writeRaw(";inference_skipped=")
+        writeIntRaw(ev.bodyInferenceSkippedCount as i64)
+        writeRaw(";extern=")
+        writeIntRaw(ev.bodyExternCount as i64)
+        writeByteRaw(10)
+    if complete:
+        return 1
+    return 2
+
+
+main() i32:
+    flowTests: string = getEnv("LANNER_SELFHOST_FLOW_TESTS")
+    if stringLen(flowTests) == 1 && flowTests[0] == 49:
+        return bodyGuardASTFlowRunSyntheticSolverTests()
+    cleanupPlanTests: string = getEnv("LANNER_SELFHOST_CLEANUP_PLAN_TESTS")
+    if stringLen(cleanupPlanTests) == 1 && cleanupPlanTests[0] == 49:
+        return bodyGuardBackendCleanupPlanRunInterfaceTests()
+    resourceEvidenceTests: string = getEnv("LANNER_SELFHOST_RESOURCE_EVIDENCE_TESTS")
+    if stringLen(resourceEvidenceTests) == 1 && resourceEvidenceTests[0] == 49:
+        return bodyGuardBackendResourceEvidenceRunInterfaceTests()
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    status: i32 = checkSource(src)
+    if status == 0:
+        return 1
+    if status == 2:
+        return 2
+    quiet: string = getEnv("LANNER_SELFHOST_QUIET_OK")
+    if stringLen(quiet) != 1 || quiet[0] != 49:
+        writeRaw("OK")
+        writeByteRaw(10)
+    return 0

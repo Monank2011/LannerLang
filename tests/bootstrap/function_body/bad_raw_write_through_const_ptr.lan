@@ -1,0 +1,6 @@
+f(raw: *u8) void:
+    unsafe:
+        raw[0] = 1
+
+main() i32:
+    return 0

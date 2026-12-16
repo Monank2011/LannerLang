@@ -1,0 +1,8 @@
+# Pass 98: the Ok guard does not match this Err value. The Err payload remains owned by result.
+nonmatchingTake98() i32:
+    result: Result[[]i32, []i32] = Err([41, 42, 43, 44])
+    take result is Ok(payload) -> return payload.len() as i32
+    return 17
+
+main() i32:
+    return nonmatchingTake98()

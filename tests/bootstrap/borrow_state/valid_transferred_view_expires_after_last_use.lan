@@ -1,0 +1,15 @@
+main() i32:
+    left: [2]i32 = [1, 2]
+    right: [2]i32 = [3, 4]
+    outer: EditView[i32] = left[:]
+    i: i32 = 0
+    chooseTransfer: bool = i >= 0
+    while i < 1:
+        i = i + 1
+        if chooseTransfer:
+            inner: EditView[i32] = right[:]
+            outer = inner
+            break
+    outer[0] = 8
+    right[0] = 9
+    return left[0] + right[0]

@@ -1,0 +1,3 @@
+main() i32:
+    c: Socket = Net.accept("x")
+    return 42

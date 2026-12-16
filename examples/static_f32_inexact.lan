@@ -1,0 +1,8 @@
+# An f32 static whose literal is not exact in binary (0.1). The static is set at start-up from the
+# double value of the literal, rounded to float, the same way the oracle does. Read back and scaled
+# by 1000: (float)0.1 * 1000 = 100.0000015, which truncates to 100.
+static ratio: f32 = 0.1
+
+main() i32:
+    x: f32 = ratio
+    return (x as f64 * 1000.0) as i32

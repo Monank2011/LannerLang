@@ -1,0 +1,13 @@
+extractNestedPartial(usePayload: bool, useAlternate: bool) []i32:
+    result: Result[[]i32, []i32] = Ok([11, 12])
+    take result is Ok(values) -> if usePayload:
+        if useAlternate:
+            return values
+        else:
+            values.len()
+    else:
+        return [41, 42]
+    return [0]
+
+main() i32:
+    return 0

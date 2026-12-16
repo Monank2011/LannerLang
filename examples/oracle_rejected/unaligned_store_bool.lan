@@ -1,0 +1,6 @@
+main() i32:
+    buf: *mut u8 = null
+    unsafe:
+        buf = stackAlloc(4, 4)
+        unalignedStore(buf, true)
+    return 42

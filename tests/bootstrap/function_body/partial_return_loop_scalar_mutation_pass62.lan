@@ -1,0 +1,12 @@
+choose(flag: bool, values: View[i32]) View[i32]:
+    count: i32 = 0
+    while flag:
+        count = count + 1
+        return values
+    return values
+
+main() i32:
+    values: [1]i32 = [70]
+    view: View[i32] = values[:]
+    selected: View[i32] = choose(false, view)
+    return selected[0] - 70

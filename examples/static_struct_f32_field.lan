@@ -1,0 +1,9 @@
+# A static struct with an f32 field initialized from an inexact literal (0.1). The field is set at
+# start-up from the double value of the literal, rounded to float. Read back and scaled by 1000:
+# (float)0.1 * 1000 = 100.0000015, which truncates to 100.
+Box[x: f32]
+
+static b: Box = Box[x: 0.1]
+
+main() i32:
+    return (b.x as f64 * 1000.0) as i32

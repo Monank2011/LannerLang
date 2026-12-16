@@ -1,0 +1,3 @@
+main() i32:
+    s = "never closed
+    return 0

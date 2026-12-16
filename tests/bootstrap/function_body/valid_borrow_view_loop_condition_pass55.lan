@@ -1,0 +1,7 @@
+main() i32:
+    values: [3]i32 = [1, 2, 3]
+    view: View[i32] = values[0:3]
+    count: i32 = 0
+    while view.len() > 0 && count < 2:
+        count = count + 1
+    return count

@@ -1,0 +1,8 @@
+consume(values: []i32) bool:
+    return true
+
+main() i32:
+    values = [7]
+    gate: bool = false
+    (gate || consume(values)) -> return 1
+    return values[0]

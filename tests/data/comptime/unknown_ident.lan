@@ -1,0 +1,1 @@
+comptime A = B + 1

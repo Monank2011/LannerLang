@@ -1,0 +1,2 @@
+static BAD: [Z]i32 = [1]
+static Z: i32 = 4

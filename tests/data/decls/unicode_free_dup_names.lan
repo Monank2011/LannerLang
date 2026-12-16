@@ -1,0 +1,6 @@
+f(a: i32) i32:
+    return a
+F(a: i32) i32:
+    return a
+f_(a: i32) i32:
+    return a

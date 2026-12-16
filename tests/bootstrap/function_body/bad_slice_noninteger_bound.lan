@@ -1,0 +1,4 @@
+main() i32:
+    values: [4]i32 = [1, 2, 3, 4]
+    view: View[i32] = values[0.5:2]
+    return 0

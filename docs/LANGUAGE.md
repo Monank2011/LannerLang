@@ -1,6 +1,6 @@
-# **Lanner 3.0.0 Language Reference**
+# **Lanner 4.0.0 Language Reference**
 
-## **What is new in Lanner 3.0.0**
+## **Language feature overview**
 
 ### Compound assignment
 
@@ -35,6 +35,34 @@ for i in 1..=10:      # 1, 2, ... 10   (inclusive)
 
 - `elif cond:` is shorthand for `else if cond:`.
 - Digit separators in numeric literals: `1_000_000`, `0xFF_FF`, `0b1010_0101`, `3.141_592`.
+
+### More ergonomics
+
+```lanner
+import "lexer.lan" as lex          # namespaced import: lex.Lexer, lex.tokenize(...)
+
+Stack[items: []i32, packed: i32]     # `packed`, `align`, `section`, `threadLocal`, `fn` are valid names
+
+pushTwice(s: &mut Stack, a: i32, b: i32):     # the return type may be omitted (means void)
+    s.items.push(a)                           # push/reserve/pop work through struct fields
+    s.items.push(b)
+
+digit(v: u64) u64:
+    return 48 + v % 10                        # a literal on the LEFT adopts the other operand's type
+```
+
+- `xs.pop()` removes and returns the last element of a dynamic array of copy elements (integers, floats, bool,
+  char). Popping an empty array traps, exactly like an out-of-range index.
+- `push`, `reserve` and `pop` accept a field chain rooted at an owned local or a `&mut` struct (`lx.tokens.push(t)`);
+  through an immutable `&` reference they are rejected.
+- `import "file.lan" as alias` gives the file its own namespace: its top-level names are reachable as `alias.name`
+  (functions, structs, enums, constants, statics, and in types and struct literals: `alias.Counter[size: 1]`).
+  Two modules may therefore declare the same names. Plain `import "file.lan"` is unchanged and shares the global
+  namespace. Notes: diagnostics show the mangled name (`alias__name`); `extern` declarations are never namespaced;
+  an alias is resolved before local variables, so avoid variables named like an alias.
+- `parseF64(bytes, start, len)` parses the decimal text `bytes[start..start+len)` of a `[]u8` into an `f64`.
+- `fn`, `packed`, `align`, `section` and `threadLocal` are soft keywords: they act as keywords in their own
+  positions and are ordinary names everywhere else.
 
 ### Performance and tooling
 
@@ -213,9 +241,18 @@ enum ErrorCode:
 
 ```lanner
 x: i32? = none
+x = 42  # a compatible payload is implicitly wrapped as Some(42)
+x is Some(v) -> return v  # a guard borrows non-copy payloads
 ```
 
-Optional payloads obey ordinary ownership rules.
+Optional payloads obey ordinary ownership rules. `Some(v)` is a tag test and binding guard, not a constructor expression; a compatible payload is wrapped by assignment/initialization and `none` represents the empty case.
+
+For explicit extraction from a named local, use `take`:
+
+```lanner
+values: []i32? = [4, 5]
+take values is Some(items) -> return items[0] + items[1]
+```
 
 ## **17. Results**
 
@@ -230,12 +267,23 @@ Ok(value)
 Err(error)
 ```
 
-Guards:
+Non-consuming guards borrow non-copy payloads:
 
 ```lanner
-r is Ok(v) -> return v
-r is Err(e) -> return 1
+r is Ok(v) -> return v[0]
+r is Err(e) -> return e
 ```
+
+Explicit extraction uses `take`:
+
+```lanner
+take r is Ok(v) -> return v[0]
+take r is Err(e) -> return e
+```
+
+A `take` guard evaluates the sum tag before transferring the payload. On a matching branch, the whole source value is consumed and the payload binding becomes responsible for any required destruction. If the tag does not match, the source remains owned and unchanged, so another tag guard can handle the other variant. If the guard body can fall through, ownership states from the matching and non-matching paths are joined; the source must be reinitialized before a later use when the join is `MaybeMoved`.
+
+The currently supported extraction form requires a named local source. Direct reference and `View`/`EditView` payloads are rejected until more precise origin propagation is implemented. A non-consuming `is Ok/Err/Some(...)` guard continues to borrow non-copy payloads and never implies a move.
 
 ## **18. Fixed arrays**
 

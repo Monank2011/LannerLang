@@ -113,6 +113,8 @@ std::string genericHint(const std::string& message) {
         return "Add a match arm for every possible enum/Option/Result case.";
     if (lower.find("out of memory") != std::string::npos)
         return "Reduce the requested allocation size or handle the allocation failure at this boundary.";
+    if (lower.find("unknown identifier") != std::string::npos)
+        return "If this name comes from an `if x is Some(name):` block, that block form does not bind it. Use the arrow form instead: `x is Some(name) -> statement`.";
     return "Read the highlighted source line first; the compiler marks the construct that needs to change.";
 }
 

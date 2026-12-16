@@ -1,0 +1,4 @@
+main() i32:
+    b: Buffer = Json.quote("x")
+    ok: bool = b.cstr().startsWith(1)
+    return 42

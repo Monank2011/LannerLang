@@ -1,0 +1,12 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [9]
+    count: i32 = 0
+    while count < 3:
+        values = [count, 2]
+        consume(values)
+        count = count + 1
+        continue
+    return 0

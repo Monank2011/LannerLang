@@ -1,0 +1,11 @@
+# Accelerator capability queries. The values depend on the host, so the program reports the backend
+# through its output and the available accelerators through its exit code: BLAS adds 1 and CUDA adds 2.
+# The sweep runs both compilers on the same machine, so the two results must agree.
+main() i32:
+    print(Accel.backend())
+    code: i32 = 0
+    if Accel.blasAvailable():
+        code = code + 1
+    if Accel.cudaAvailable():
+        code = code + 2
+    return code

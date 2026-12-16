@@ -1,0 +1,6 @@
+Point[x: i32, y: i32]
+
+main(flag: bool) i32:
+    point: Point = Point[x: 10, y: 20]
+    flag -> return 7
+    return point.x

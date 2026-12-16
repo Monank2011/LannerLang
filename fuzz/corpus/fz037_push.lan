@@ -1,0 +1,5 @@
+main() i32:
+    xs: []u64 = []u64.new()
+    xs.push(-5)
+    print(xs.len() as i64)
+    return 0

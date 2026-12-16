@@ -1,0 +1,24 @@
+# Namespaced module: `reset`, `size` and `Counter` live in the `counter` namespace.
+comptime LIMIT = 100
+
+Counter[size: i32, step: i32]
+
+enum Mode:
+    Up
+    Down = 5
+
+size(c: &Counter) i32:
+    return c.size
+
+reset(c: &mut Counter):
+    c.size = 0
+
+bump(c: &mut Counter, mode: Mode) i32:
+    if mode == Mode.Up:
+        c.size += c.step
+    else:
+        c.size -= c.step
+    return size(c)
+
+make(step: i32) Counter:
+    return Counter[size: 0, step: step]

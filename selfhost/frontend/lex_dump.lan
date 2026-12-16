@@ -1,0 +1,62 @@
+# Token dumper for the Lanner-written lexer. Output must be byte-identical to
+# `lanner FILE --dump-tokens` (the C++ reference). The path-taking entrypoint is
+# called directly by the native driver; `tokenName` is re-exported by token.lan.
+import "lexer.lan" as lex
+
+hexDigit(n: u8) u8:
+    if n < 10:
+        return 48 + n
+    return 87 + n
+
+writeEscaped(pool: &[]u8, start: usize, size: usize):
+    for i in 0..size:
+        ch: u8 = pool[start + i]
+        if ch == 10:
+            writeRaw("\\n")
+        elif ch == 13:
+            writeRaw("\\r")
+        elif ch == 9:
+            writeRaw("\\t")
+        elif ch == 92:
+            writeRaw("\\\\")
+        elif ch == 34:
+            writeRaw("\\\"")
+        elif ch < 32 || ch > 126:
+            writeRaw("\\x")
+            writeByteRaw(hexDigit(ch >> 4) as i64)
+            writeByteRaw(hexDigit(ch & 15) as i64)
+        else:
+            writeByteRaw(ch as i64)
+
+dumpTokens(path: string) i32:
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeRaw("ERROR Lex error at ")
+        writeIntRaw(lx.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(lx.errCol as i64)
+        writeRaw(": ")
+        writeRaw(lx.errMsg)
+        if lx.errHasChar:
+            writeRaw(" '")
+            writeByteRaw(lx.errChar as i64)
+            writeRaw("'")
+        writeByteRaw(10)
+        return 1
+    for i in 0..lx.tokens.len():
+        writeIntRaw(lx.tokens[i].line as i64)
+        writeRaw(":")
+        writeIntRaw(lx.tokens[i].col as i64)
+        writeRaw(" ")
+        writeRaw(tokenName(lx.tokens[i].kind))
+        writeRaw(" \"")
+        writeEscaped(&lx.pool, lx.tokens[i].textStart, lx.tokens[i].textLen)
+        writeRaw("\"")
+        writeByteRaw(10)
+    return 0
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    return dumpTokens(path)

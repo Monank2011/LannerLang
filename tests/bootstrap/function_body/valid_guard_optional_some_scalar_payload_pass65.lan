@@ -1,0 +1,9 @@
+readSome() i32:
+    value: i32? = 75
+    value is Some(payload) -> return payload
+    return 0
+
+main() i32:
+    if readSome() != 75:
+        return 1
+    return 0

@@ -1,0 +1,11 @@
+extractMaybe() []i32:
+    result: Result[[]i32, i32] = Ok([11, 12])
+    take result is Ok(values) -> if values.len() > 0:
+        return values
+    return [0]
+
+main() i32:
+    result: []i32 = extractMaybe()
+    if result.len() != 2:
+        return 1
+    return 0

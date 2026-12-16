@@ -1,0 +1,6 @@
+Point[x: i32, y: i32]
+
+main() i32:
+    point: Point = Point[x: 1, y: 2]
+    points: []Point = [point]
+    return point.x

@@ -1,0 +1,15 @@
+sum(xs: [3]i32) i32:
+    total: i32 = 0
+    for item in xs:
+        total = total + item
+    return total
+
+sumView(xs: View[i32]) i32:
+    total: i32 = 0
+    for item in xs:
+        total = total + item
+    return total
+
+main() i32:
+    a: [3]i32 = [10, 20, 12]
+    return sum(a) - 42

@@ -1,0 +1,7 @@
+Point[x: i32, y: i32]
+
+main() i32:
+    points: []Point = []Point
+    point: Point = Point[x: 1, y: 2]
+    points.push(point)
+    return point.x

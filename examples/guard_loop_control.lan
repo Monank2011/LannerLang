@@ -1,0 +1,7 @@
+main() i32:
+    total: i32 = 0
+    for i in 0..20:
+        i == 5 -> break
+        i % 2 == 0 -> continue
+        total += i
+    return total

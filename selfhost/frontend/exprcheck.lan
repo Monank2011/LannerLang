@@ -1,0 +1,633 @@
+# Lanner 4.0.0 self-hosted frontend: static-initializer expression typing.
+#
+# This is deliberately a separate pass from declaration parity: --dump-decls mirrors
+# TypeChecker::checkDeclarations(), which stops before expression typing. This pass
+# ports the expected-type rules needed by constant static initializers and is tested
+# against the production compiler's full --check path.
+import "parser.lan"
+import "text.lan"
+import "decls.lan"
+
+# ---- type helpers -------------------------------------------------------------------------------
+
+newNamedType(ps: &mut Parser, name: i32) i32:
+    id: i32 = newNode(ps, NK_Type, 0, 0)
+    ps.nodes[id as usize].s0 = name
+    return id
+
+newTextType(ps: &mut Parser, name: string) i32:
+    return newNamedType(ps, strLit(ps, name))
+
+cloneTypeChain(ps: &mut Parser, src: i32) i32:
+    head: i32 = -1
+    tail: i32 = -1
+    cur: i32 = src
+    while cur >= 0:
+        item: i32 = cloneTypeNode(ps, cur)
+        if head < 0:
+            head = item
+        else:
+            ps.nodes[tail as usize].next = item
+        tail = item
+        cur = ps.nodes[cur as usize].next
+    return head
+
+cloneTypeNode(ps: &mut Parser, src: i32) i32:
+    if src < 0:
+        return -1
+    s: usize = src as usize
+    id: i32 = newNode(ps, NK_Type, ps.nodes[s].line, ps.nodes[s].col)
+    ps.nodes[id as usize].flags = ps.nodes[s].flags
+    ps.nodes[id as usize].s0 = ps.nodes[s].s0
+    ps.nodes[id as usize].a = ps.nodes[s].a
+    ps.nodes[id as usize].num = ps.nodes[s].num
+    ps.nodes[id as usize].b = cloneTypeChain(ps, ps.nodes[s].b)
+    return id
+
+isFloatType(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    flags: i32 = ps.nodes[id as usize].flags
+    if (flags & (1 | 2 | 4 | 16)) != 0:
+        return false
+    return strIs(ps, ps.nodes[id as usize].s0, "f32") || strIs(ps, ps.nodes[id as usize].s0, "f64")
+
+isNumericType(ps: &mut Parser, id: i32) bool:
+    return typeIsInteger(ps, id) || isFloatType(ps, id)
+
+# TypeChecker::isVoid is true only for the plain `void` type; `&void`, `[]void` and `void?` are not void.
+isPlainVoidType(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    flags: i32 = ps.nodes[id as usize].flags
+    if (flags & (1 | 2 | 4 | 16)) != 0:
+        return false
+    return strIs(ps, ps.nodes[id as usize].s0, "void")
+
+isPlainBoolType(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    flags: i32 = ps.nodes[id as usize].flags
+    if (flags & (1 | 2 | 4 | 16)) != 0:
+        return false
+    return strIs(ps, ps.nodes[id as usize].s0, "bool")
+
+# A direct `&place` or `&mut place` expression. Unlike a reference-typed name, it is not read through where a
+# value is expected: `y: u64 = &s` and `return &s` are type errors in the oracle.
+isDirectAddressOf(ps: &mut Parser, expr: i32) bool:
+    if expr < 0:
+        return false
+    if ps.nodes[expr as usize].kind != NK_UnaryOp:
+        return false
+    op: i32 = ps.nodes[expr as usize].s1
+    return strIs(ps, op, "&") || strIs(ps, op, "&mut")
+
+isReferenceTypeNode(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    return (ps.nodes[id as usize].flags & 4) != 0
+
+castTouchesRawOrFn(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    if (ps.nodes[id as usize].flags & 16) != 0:
+        return true
+    return strIs(ps, ps.nodes[id as usize].s0, "fn")
+
+# The allowlist from TypeChecker::checkCast for non-pointer casts: numeric to numeric,
+# bool to and from integers, and bool to bool. Raw-pointer and function-pointer casts keep
+# their own checks, so they are not decided here.
+castIsPlainAllowed(ps: &mut Parser, src: i32, dst: i32) bool:
+    if src < 0 || dst < 0:
+        return true
+    if castTouchesRawOrFn(ps, src) || castTouchesRawOrFn(ps, dst):
+        return true
+    if isNumericType(ps, src) && isNumericType(ps, dst):
+        return true
+    if isPlainBoolType(ps, src) && typeIsInteger(ps, dst):
+        return true
+    if typeIsInteger(ps, src) && isPlainBoolType(ps, dst):
+        return true
+    if isPlainBoolType(ps, src) && isPlainBoolType(ps, dst):
+        return true
+    return false
+
+# An untyped binding takes the default i32; its literal must fit, so nothing is truncated silently.
+# `-2147483648` fits. Only a literal (optionally negated) is checked here.
+untypedLiteralFitsI32(ps: &mut Parser, value: i32) bool:
+    if value < 0:
+        return true
+    lit: i32 = value
+    negated: bool = false
+    if ps.nodes[value as usize].kind == NK_UnaryOp && strIs(ps, ps.nodes[value as usize].s1, "-"):
+        lit = ps.nodes[value as usize].h
+        negated = true
+    if lit < 0 || ps.nodes[lit as usize].kind != NK_IntLit:
+        return true
+    if negated && strIs(ps, ps.nodes[lit as usize].s0, "2147483648"):
+        return true
+    return integerLiteralFits(ps, lit, newTextType(ps, "i32"))
+
+integerLiteralFits(ps: &mut Parser, expr: i32, target: i32) bool:
+    if expr < 0 || target < 0 || ps.nodes[expr as usize].kind != NK_IntLit || !typeIsInteger(ps, target):
+        return true
+    name: i32 = ps.nodes[target as usize].s0
+    bits: u32 = 0
+    signed: bool = strIs(ps, name, "isize")
+    if strIs(ps, name, "isize") || strIs(ps, name, "usize"):
+        bits = 64
+    else:
+        nameLen: usize = ps.strLen[name as usize]
+        nameOff: usize = ps.strOff[name as usize]
+        if nameLen < 2:
+            return false
+        signed = ps.strBytes[nameOff] == 105
+        for k in 1..nameLen:
+            c: u8 = ps.strBytes[nameOff + k]
+            if c < 48 || c > 57:
+                return false
+            bits = bits * 10 + (c - 48) as u32
+    if bits == 0:
+        return false
+    literalSid: i32 = ps.nodes[expr as usize].s0
+    start: usize = ps.strOff[literalSid as usize]
+    size: usize = ps.strLen[literalSid as usize]
+    base: u64 = 10
+    pos: usize = 0
+    if size > 2 && ps.strBytes[start] == 48 && (ps.strBytes[start + 1] == 120 || ps.strBytes[start + 1] == 88):
+        base = 16
+        pos = 2
+    elif size > 2 && ps.strBytes[start] == 48 && (ps.strBytes[start + 1] == 98 || ps.strBytes[start + 1] == 66):
+        base = 2
+        pos = 2
+    value: u64 = 0
+    maxValue: u64 = 18446744073709551615
+    digits: usize = 0
+    for k in pos..size:
+        c2: u8 = ps.strBytes[start + k]
+        if c2 == 95:
+            continue
+        digit: u64 = 100
+        if c2 >= 48 && c2 <= 57:
+            digit = (c2 - 48) as u64
+        elif c2 >= 65 && c2 <= 70:
+            digit = (c2 - 65 + 10) as u64
+        elif c2 >= 97 && c2 <= 102:
+            digit = (c2 - 97 + 10) as u64
+        if digit >= base:
+            return false
+        if value > (maxValue - digit) / base:
+            return false
+        value = value * base + digit
+        digits = digits + 1
+    if digits == 0:
+        return false
+    if bits >= 64:
+        return true
+    one: u64 = 1
+    if signed:
+        limit: u64 = (one << ((bits - 1) as u64)) - 1
+        return value <= limit
+    limit2: u64 = one << (bits as u64)
+    return value < limit2
+
+isScalarType(ps: &mut Parser, id: i32) bool:
+    if id < 0:
+        return false
+    return (ps.nodes[id as usize].flags & (1 | 2 | 4 | 16)) == 0
+
+typesEqual(ps: &mut Parser, a: i32, b: i32) bool:
+    if a < 0 || b < 0:
+        return a == b
+    ai: usize = a as usize
+    bi: usize = b as usize
+    if !strEq(ps, ps.nodes[ai].s0, ps.nodes[bi].s0):
+        return false
+    mask: i32 = 1 | 2 | 4 | 8 | 16 | 32 | 64
+    if (ps.nodes[ai].flags & mask) != (ps.nodes[bi].flags & mask):
+        return false
+    if (ps.nodes[ai].flags & 64) != 0 && ps.nodes[ai].num != ps.nodes[bi].num:
+        return false
+    acur: i32 = ps.nodes[ai].b
+    bcur: i32 = ps.nodes[bi].b
+    while acur >= 0 && bcur >= 0:
+        if !typesEqual(ps, acur, bcur):
+            return false
+        acur = ps.nodes[acur as usize].next
+        bcur = ps.nodes[bcur as usize].next
+    return acur < 0 && bcur < 0
+
+# The default type of an untyped literal (i32 for integers, f64 for floats). Flag bit
+# 128 marks it as literal-derived: only such a type may contextually adopt another
+# primitive numeric type in compatibleType. A declared i32/f64 (a variable, parameter,
+# field, or element type) never carries the marker and never silently converts.
+newLiteralDefaultType(ps: &mut Parser, name: string) i32:
+    litId: i32 = newTextType(ps, name)
+    ps.nodes[litId as usize].flags = ps.nodes[litId as usize].flags | 128
+    return litId
+
+# Strips the literal marker (bit 128) from a type that becomes a binding's stored type:
+# `x = 5` yields a plain i32 binding, not a contextual wildcard.
+bodyRealBindingType(ps: &mut Parser, ty: i32) i32:
+    if ty < 0 || (ps.nodes[ty as usize].flags & 128) == 0:
+        return ty
+    realId: i32 = cloneTypeNode(ps, ty)
+    ps.nodes[realId as usize].flags = ps.nodes[realId as usize].flags & ~128
+    return realId
+
+compatibleType(ps: &mut Parser, actual: i32, expected: i32) bool:
+    if actual < 0 || expected < 0:
+        return false
+    if strIs(ps, ps.nodes[actual as usize].s0, "none") && (ps.nodes[expected as usize].flags & 2) != 0:
+        return true
+    ef: i32 = ps.nodes[expected as usize].flags
+    af: i32 = ps.nodes[actual as usize].flags
+    if (ef & 2) != 0 && (af & 2) == 0:
+        payload: i32 = cloneTypeNode(ps, expected)
+        ps.nodes[payload as usize].flags = ps.nodes[payload as usize].flags & ~2
+        return compatibleType(ps, actual, payload)
+    # The literal weakening applies to plain scalars only, and only to literal-derived
+    # types (flag 128). An array's element name is also `i32`, and a declared i32
+    # variable is a real i32: neither may adopt another integer type, matching the
+    # oracle (`expected u32, got i32` for `xs.push(v)` with `v: i32`).
+    if (af & 128) != 0 && strIs(ps, ps.nodes[actual as usize].s0, "i32") && typeIsInteger(ps, expected) && (ef & (1 | 2 | 4)) == 0 && (af & (1 | 2 | 4 | 16 | 64)) == 0:
+        return true
+    if (af & 128) != 0 && strIs(ps, ps.nodes[actual as usize].s0, "f64") && (ef & (1 | 2 | 4)) == 0 && (af & (1 | 2 | 4 | 16 | 64)) == 0 && (strIs(ps, ps.nodes[expected as usize].s0, "f32") || strIs(ps, ps.nodes[expected as usize].s0, "f64")):
+        return true
+    # Mutable references/raw pointers can be weakened to read-only ones.
+    if (af & 4) != 0 && (ef & 4) != 0 && (af & 8) != 0 && (ef & 8) == 0:
+        acopy: i32 = cloneTypeNode(ps, actual)
+        ps.nodes[acopy as usize].flags = ps.nodes[acopy as usize].flags & ~8
+        return typesEqual(ps, acopy, expected)
+    if (af & 16) != 0 && (ef & 16) != 0 && (af & 8) != 0 && (ef & 8) == 0:
+        acopy2: i32 = cloneTypeNode(ps, actual)
+        ps.nodes[acopy2 as usize].flags = ps.nodes[acopy2 as usize].flags & ~8
+        return typesEqual(ps, acopy2, expected)
+    # A reference is read through where a value is expected, as the oracle does.
+    if (af & 4) != 0 && (ef & 4) == 0:
+        aval: i32 = cloneTypeNode(ps, actual)
+        ps.nodes[aval as usize].flags = ps.nodes[aval as usize].flags & ~4
+        return typesEqual(ps, aval, expected)
+    return typesEqual(ps, actual, expected)
+
+appendTypeString(ps: &mut Parser, t: &mut Text, id: i32):
+    if id < 0:
+        textStr(t, "<null>")
+        return
+    n: usize = id as usize
+    flags: i32 = ps.nodes[n].flags
+    if (flags & 4) != 0:
+        textStr(t, "&")
+        if (flags & 8) != 0:
+            textStr(t, "mut ")
+    elif (flags & 16) != 0:
+        textStr(t, "*")
+        if (flags & 8) != 0:
+            textStr(t, "mut ")
+    if (flags & 1) != 0:
+        if (flags & 64) != 0:
+            textByte(t, 91)
+            textU64(t, ps.nodes[n].num as u64)
+            textByte(t, 93)
+        else:
+            textStr(t, "[]")
+    if ps.nodes[n].s0 >= 0:
+        sid: i32 = ps.nodes[n].s0
+        textRange(t, &ps.strBytes, ps.strOff[sid as usize], ps.strLen[sid as usize])
+    cur: i32 = ps.nodes[n].b
+    if cur >= 0:
+        textByte(t, 91)
+        first: bool = true
+        while cur >= 0:
+            if !first:
+                textStr(t, ", ")
+            first = false
+            appendTypeString(ps, t, cur)
+            cur = ps.nodes[cur as usize].next
+        textByte(t, 93)
+    if (flags & 2) != 0:
+        textByte(t, 63)
+
+failStaticTypeMismatch(ps: &mut Parser, ev: &mut Evaluator, st: i32, actual: i32, expected: i32):
+    if ev.failed:
+        return
+    ev.failed = true
+    textStr(&mut ev.msg, "static '")
+    msgSid(ev, ps, ps.nodes[st as usize].s0)
+    textStr(&mut ev.msg, "' initializer has type ")
+    appendTypeString(ps, &mut ev.msg, actual)
+    textStr(&mut ev.msg, ", expected ")
+    appendTypeString(ps, &mut ev.msg, expected)
+
+failConstExpr(ps: &mut Parser, ev: &mut Evaluator, expr: i32, message: string):
+    if ev.failed:
+        return
+    ev.failed = true
+    textStr(&mut ev.msg, "Type error: ")
+    textStr(&mut ev.msg, message)
+    if expr >= 0:
+        msgAtLine(ev, ps.nodes[expr as usize].line)
+
+# ---- expression inference -----------------------------------------------------------------------
+
+isComparisonOp(ps: &mut Parser, op: i32) bool:
+    return strIs(ps, op, "==") || strIs(ps, op, "!=") || strIs(ps, op, "<") || strIs(ps, op, ">") || strIs(ps, op, "<=") || strIs(ps, op, ">=")
+
+isArithmeticOp(ps: &mut Parser, op: i32) bool:
+    return strIs(ps, op, "+") || strIs(ps, op, "-") || strIs(ps, op, "*") || strIs(ps, op, "/") || strIs(ps, op, "%") || strIs(ps, op, "|") || strIs(ps, op, "&") || strIs(ps, op, "^") || strIs(ps, op, "<<") || strIs(ps, op, ">>")
+
+buildFunctionType(ps: &mut Parser, fnid: i32) i32:
+    fnnode: usize = fnid as usize
+    out: i32 = newTextType(ps, "fn")
+    if (ps.nodes[fnnode].flags & 2) != 0:
+        ps.nodes[out as usize].flags = 32
+    head: i32 = -1
+    tail: i32 = -1
+    param: i32 = ps.nodes[fnnode].b
+    while param >= 0:
+        ty: i32 = cloneTypeNode(ps, ps.nodes[param as usize].a)
+        if head < 0:
+            head = ty
+        else:
+            ps.nodes[tail as usize].next = ty
+        tail = ty
+        param = ps.nodes[param as usize].next
+    ret: i32 = cloneTypeNode(ps, ps.nodes[fnnode].a)
+    if head < 0:
+        head = ret
+    else:
+        ps.nodes[tail as usize].next = ret
+    ps.nodes[out as usize].b = head
+    return out
+
+structFieldType(ps: &mut Parser, reg: &Registry, structName: i32, fieldName: i32) i32:
+    for k in 0..reg.structs.len():
+        did: i32 = reg.structs[k]
+        if strEq(ps, ps.nodes[did as usize].s0, structName):
+            field: i32 = ps.nodes[did as usize].b
+            while field >= 0:
+                if strEq(ps, ps.nodes[field as usize].s0, fieldName):
+                    return ps.nodes[field as usize].a
+                field = ps.nodes[field as usize].next
+            return -1
+    return -1
+
+# Return true only when every expression in this static-initializer subtree has a type
+# established by the bounded static checker. This is stricter than merely receiving a nonnegative
+# result from inferStaticExprImpl: its legacy fallback for unsupported identifiers/expressions may
+# be sufficient to continue diagnostics, but must never be published as a trustworthy ABI type.
+staticExprCanPublishType(ps: &mut Parser, reg: &Registry, id: i32, expected: i32) bool:
+    if id < 0 || (id as usize) >= ps.sourceNodeCount:
+        return false
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    if kind == NK_IntLit || kind == NK_FloatLit || kind == NK_StringLit || kind == NK_BoolLit:
+        return true
+    if kind == NK_NoneLit:
+        return ps.nodes[n].s0 >= 0 && strIs(ps, ps.nodes[n].s0, "null") && expected >= 0 && (ps.nodes[expected as usize].flags & 16) != 0
+    if kind == NK_Identifier:
+        if expected < 0 || !strIs(ps, ps.nodes[expected as usize].s0, "fn"):
+            return false
+        for k in 0..reg.functions.len():
+            fnid: i32 = reg.functions[k]
+            if strEq(ps, ps.nodes[fnid as usize].s0, ps.nodes[n].s0):
+                return true
+        return false
+    if kind == NK_UnaryOp:
+        child: i32 = ps.nodes[n].h
+        return child >= 0 && (child as usize) < ps.nodeTypeStateByNode.len() && ps.nodeTypeStateByNode[child as usize] == 1
+    if kind == NK_BinaryOp:
+        left: i32 = ps.nodes[n].b
+        right: i32 = ps.nodes[n].c
+        return left >= 0 && right >= 0 && (left as usize) < ps.nodeTypeStateByNode.len() && (right as usize) < ps.nodeTypeStateByNode.len() && ps.nodeTypeStateByNode[left as usize] == 1 && ps.nodeTypeStateByNode[right as usize] == 1
+    if kind == NK_Cast:
+        child2: i32 = ps.nodes[n].h
+        return child2 >= 0 && (child2 as usize) < ps.nodeTypeStateByNode.len() && ps.nodeTypeStateByNode[child2 as usize] == 1
+    if kind == NK_ArrayLit:
+        item: i32 = ps.nodes[n].e
+        while item >= 0:
+            if (item as usize) >= ps.nodeTypeStateByNode.len() || ps.nodeTypeStateByNode[item as usize] != 1:
+                return false
+            item = ps.nodes[item as usize].next
+        return true
+    if kind == NK_StructLit:
+        fieldInit: i32 = ps.nodes[n].g
+        while fieldInit >= 0:
+            value: i32 = ps.nodes[fieldInit as usize].a
+            if value < 0 || (value as usize) >= ps.nodeTypeStateByNode.len() || ps.nodeTypeStateByNode[value as usize] != 1:
+                return false
+            fieldInit = ps.nodes[fieldInit as usize].next
+        return true
+    return false
+
+# The public wrapper records only proven static-expression types. Recursive calls from the
+# implementation intentionally route back through this wrapper, so every nested value expression
+# is independently annotated before its parent decides whether it is safe to publish.
+inferStaticExpr(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, id: i32, expected: i32) i32:
+    result: i32 = inferStaticExprImpl(ps, ev, reg, id, expected)
+    if !ev.failed && result >= 0 && staticExprCanPublishType(ps, reg, id, expected):
+        if id >= 0 && (id as usize) < ps.sourceNodeCount:
+            ps.nodeTypeByNode[id as usize] = result
+            ps.nodeTypeStateByNode[id as usize] = 1
+            ps.inferredTypeEvents.push(id)
+    return result
+
+inferStaticExprImpl(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry, id: i32, expected: i32) i32:
+    if ev.failed || id < 0:
+        return -1
+    n: usize = id as usize
+    kind: i32 = ps.nodes[n].kind
+    if kind == NK_IntLit:
+        if expected >= 0 && strIs(ps, ps.nodes[expected as usize].s0, "Atomic") && ps.nodes[expected as usize].b >= 0 && typeIsInteger(ps, ps.nodes[expected as usize].b):
+            if !integerLiteralFits(ps, id, ps.nodes[expected as usize].b):
+                failConstExpr(ps, ev, id, "integer literal does not fit the Atomic payload type")
+            return expected
+        if expected >= 0 && typeIsInteger(ps, expected):
+            if !integerLiteralFits(ps, id, expected):
+                failConstExpr(ps, ev, id, "integer literal does not fit the expected integer type")
+                return expected
+            return expected
+        return newTextType(ps, "i32")
+    if kind == NK_FloatLit:
+        if expected >= 0 && isFloatType(ps, expected):
+            return expected
+        return newTextType(ps, "f64")
+    if kind == NK_StringLit:
+        return newTextType(ps, "string")
+    if kind == NK_BoolLit:
+        return newTextType(ps, "bool")
+    if kind == NK_NoneLit:
+        if ps.nodes[n].s0 >= 0 && strIs(ps, ps.nodes[n].s0, "null"):
+            if expected >= 0 && (ps.nodes[expected as usize].flags & 16) != 0:
+                return expected
+            failConstExpr(ps, ev, id, "'null' requires a raw-pointer expected type")
+            return newTextType(ps, "none")
+        if expected >= 0 && (ps.nodes[expected as usize].flags & 2) != 0:
+            return expected
+        failConstExpr(ps, ev, id, "'none' requires an optional expected type")
+        return newTextType(ps, "none")
+    if kind == NK_Identifier:
+        if expected >= 0 && strIs(ps, ps.nodes[expected as usize].s0, "fn"):
+            for k in 0..reg.functions.len():
+                fnid: i32 = reg.functions[k]
+                if strEq(ps, ps.nodes[fnid as usize].s0, ps.nodes[n].s0):
+                    actualFn: i32 = buildFunctionType(ps, fnid)
+                    if !compatibleType(ps, actualFn, expected):
+                        failConstExpr(ps, ev, id, "function value has an incompatible function-pointer type")
+                    return actualFn
+        return newTextType(ps, "i32")
+    if kind == NK_UnaryOp:
+        op: i32 = ps.nodes[n].s1
+        innerExpected: i32 = -1
+        # `~` takes the contextual integer type too, so `~3` in an i64 initializer is i64 (as in the oracle).
+        if strIs(ps, op, "+") || strIs(ps, op, "-") || strIs(ps, op, "~"):
+            if expected >= 0 && isNumericType(ps, expected):
+                innerExpected = expected
+        elif strIs(ps, op, "!"):
+            innerExpected = newTextType(ps, "bool")
+        inner: i32 = inferStaticExpr(ps, ev, reg, ps.nodes[n].h, innerExpected)
+        if strIs(ps, op, "!"):
+            if !strIs(ps, ps.nodes[inner as usize].s0, "bool"):
+                failConstExpr(ps, ev, id, "logical negation requires a bool operand")
+            return newTextType(ps, "bool")
+        if strIs(ps, op, "~") && !typeIsInteger(ps, inner):
+            failConstExpr(ps, ev, id, "bitwise complement requires an integer operand")
+        if (strIs(ps, op, "+") || strIs(ps, op, "-")) && !isNumericType(ps, inner):
+            failConstExpr(ps, ev, id, "unary numeric operator requires a numeric operand")
+        return inner
+    if kind == NK_BinaryOp:
+        op2: i32 = ps.nodes[n].s1
+        leftExpected: i32 = -1
+        if expected >= 0 && isArithmeticOp(ps, op2) && isNumericType(ps, expected):
+            leftExpected = expected
+        left: i32 = inferStaticExpr(ps, ev, reg, ps.nodes[n].b, leftExpected)
+        rightExpected: i32 = left
+        if isComparisonOp(ps, op2) || strIs(ps, op2, "&&") || strIs(ps, op2, "||"):
+            rightExpected = left
+        right: i32 = inferStaticExpr(ps, ev, reg, ps.nodes[n].c, rightExpected)
+        if strIs(ps, op2, "&&") || strIs(ps, op2, "||"):
+            if !strIs(ps, ps.nodes[left as usize].s0, "bool") || !strIs(ps, ps.nodes[right as usize].s0, "bool"):
+                failConstExpr(ps, ev, id, "logical operators require bool operands")
+            return newTextType(ps, "bool")
+        if isComparisonOp(ps, op2):
+            if strIs(ps, op2, "<") || strIs(ps, op2, ">") || strIs(ps, op2, "<=") || strIs(ps, op2, ">="):
+                if !isNumericType(ps, left) || !isNumericType(ps, right) || !typesEqual(ps, left, right):
+                    failConstExpr(ps, ev, id, "ordering comparison requires two values of the same numeric type")
+            elif !compatibleType(ps, left, right) && !compatibleType(ps, right, left):
+                failConstExpr(ps, ev, id, "comparison operands have incompatible types")
+            return newTextType(ps, "bool")
+        if isArithmeticOp(ps, op2):
+            # Integer-only operators are stricter than ordinary arithmetic.
+            if strIs(ps, op2, "%") || strIs(ps, op2, "|") || strIs(ps, op2, "&") || strIs(ps, op2, "^") || strIs(ps, op2, "<<") || strIs(ps, op2, ">>"):
+                if !typeIsInteger(ps, left) || !typeIsInteger(ps, right) || !typesEqual(ps, left, right):
+                    failConstExpr(ps, ev, id, "bitwise/shift/modulo operators require integer operands of the same type")
+                    return left
+            else:
+                # The general assignment compatibility rule for unsuffixed i32 literals
+                # must not hide mixed-width or nonnumeric arithmetic operands.
+                if !isNumericType(ps, left) || !isNumericType(ps, right) || !typesEqual(ps, left, right):
+                    failConstExpr(ps, ev, id, "arithmetic operands must have the same numeric type")
+                    return left
+            if expected >= 0 && isNumericType(ps, expected):
+                return expected
+            return left
+        return left
+    if kind == NK_Cast:
+        target: i32 = ps.nodes[n].a
+        validateType(ps, ev, reg, target, ps.nodes[n].line)
+        inferStaticExpr(ps, ev, reg, ps.nodes[n].h, -1)
+        return target
+    if kind == NK_ArrayLit:
+        if expected >= 0 && (ps.nodes[expected as usize].flags & 1) != 0:
+            element: i32 = cloneTypeNode(ps, expected)
+            ps.nodes[element as usize].flags = ps.nodes[element as usize].flags & ~(1 | 2 | 4 | 8 | 64)
+            ps.nodes[element as usize].num = 0
+            count: i32 = 0
+            cur: i32 = ps.nodes[n].e
+            while cur >= 0:
+                count = count + 1
+                elemActual: i32 = inferStaticExpr(ps, ev, reg, cur, element)
+                if !compatibleType(ps, elemActual, element):
+                    failConstExpr(ps, ev, cur, "array element has an incompatible type")
+                    return expected
+                cur = ps.nodes[cur as usize].next
+            if (ps.nodes[expected as usize].flags & 64) != 0 && count as i64 != ps.nodes[expected as usize].num:
+                failConstExpr(ps, ev, id, "array literal element count does not match the declared fixed-array size")
+            if ps.nodes[n].s3 >= 0 && !strEq(ps, ps.nodes[n].s3, ps.nodes[element as usize].s0):
+                failConstExpr(ps, ev, id, "array literal element type does not match the declared type")
+            return expected
+        if ps.nodes[n].e >= 0:
+            first: i32 = inferStaticExpr(ps, ev, reg, ps.nodes[n].e, -1)
+            out: i32 = cloneTypeNode(ps, first)
+            ps.nodes[out as usize].flags = ps.nodes[out as usize].flags | 1
+            return out
+        return newTextType(ps, "[]")
+    if kind == NK_StructLit:
+        actualStruct: i32 = newNamedType(ps, ps.nodes[n].s4)
+        fieldInit: i32 = ps.nodes[n].g
+        while fieldInit >= 0:
+            previous: i32 = ps.nodes[n].g
+            while previous != fieldInit:
+                if strEq(ps, ps.nodes[previous as usize].s0, ps.nodes[fieldInit as usize].s0):
+                    failConstExpr(ps, ev, fieldInit, "struct field is specified more than once")
+                    return actualStruct
+                previous = ps.nodes[previous as usize].next
+            fieldName: i32 = ps.nodes[fieldInit as usize].s0
+            fieldType: i32 = structFieldType(ps, reg, ps.nodes[n].s4, fieldName)
+            if fieldType < 0:
+                failConstExpr(ps, ev, fieldInit, "unknown field in static struct initializer")
+                return actualStruct
+            fieldActual: i32 = inferStaticExpr(ps, ev, reg, ps.nodes[fieldInit as usize].a, fieldType)
+            if !compatibleType(ps, fieldActual, fieldType):
+                failConstExpr(ps, ev, fieldInit, "struct field initializer has an incompatible type")
+                return actualStruct
+            fieldInit = ps.nodes[fieldInit as usize].next
+        # A struct literal must initialize each declared field exactly once.
+        foundStruct: i32 = -1
+        for k in 0..reg.structs.len():
+            did: i32 = reg.structs[k]
+            if strEq(ps, ps.nodes[did as usize].s0, ps.nodes[n].s4):
+                foundStruct = did
+                break
+        if foundStruct < 0:
+            failConstExpr(ps, ev, id, "unknown struct in static initializer")
+            return actualStruct
+        declField: i32 = ps.nodes[foundStruct as usize].b
+        while declField >= 0:
+            supplied: bool = false
+            fieldInit = ps.nodes[n].g
+            while fieldInit >= 0:
+                if strEq(ps, ps.nodes[fieldInit as usize].s0, ps.nodes[declField as usize].s0):
+                    supplied = true
+                    break
+                fieldInit = ps.nodes[fieldInit as usize].next
+            if !supplied:
+                failConstExpr(ps, ev, id, "missing field in static struct initializer")
+                return actualStruct
+            declField = ps.nodes[declField as usize].next
+        return actualStruct
+    return newTextType(ps, "i32")
+
+# Perform the expression-type phase omitted by --dump-decls, in the same static-name order.
+checkStaticInitializerTypes(ps: &mut Parser, ev: &mut Evaluator, reg: &Registry):
+    for k in 0..reg.statics.len():
+        if ev.failed:
+            return
+        st: i32 = reg.statics[k]
+        n: usize = st as usize
+        if (ps.nodes[n].flags & 4) != 0:
+            continue
+        value: i32 = ps.nodes[n].c
+        if value < 0:
+            # Lanner 4.1: initializer-less static (zero-filled .bss storage).
+            # The declaration checker (decls.lan) already restricted the form
+            # to mutable integer scalars and fixed-size integer arrays, so
+            # there is no initializer expression to type-check here.
+            continue
+        expected: i32 = ps.nodes[n].a
+        actual: i32 = inferStaticExpr(ps, ev, reg, value, expected)
+        if ev.failed:
+            return
+        if !compatibleType(ps, actual, expected):
+            failStaticTypeMismatch(ps, ev, st, actual, expected)
+            return

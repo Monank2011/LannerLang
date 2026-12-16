@@ -1,0 +1,18 @@
+main() i32:
+    a: i64 = -64
+    a >>= 2
+    a != -16 -> return 1
+    b: u32 = 0x80000000
+    b >>= 31
+    b != 1 -> return 2
+    c: u8 = 3
+    c <<= 7
+    c != 128 -> return 3
+    d: [2]i32 = [1, 2]
+    d[1] <<= 4
+    d[1] != 32 -> return 4
+    e: i32 = 5
+    sh: i32 = 2
+    e <<= sh
+    e != 20 -> return 5
+    return 0

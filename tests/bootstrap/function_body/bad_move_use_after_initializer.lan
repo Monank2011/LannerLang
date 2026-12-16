@@ -1,0 +1,4 @@
+main() i32:
+    source: []i32 = [1, 2, 3]
+    destination: []i32 = source
+    return source.len() as i32

@@ -1,0 +1,5 @@
+main() i32:
+    values: [3]i32 = [1, 2, 3]
+    view: View[i32] = values[:]
+    edit: EditView[i32] = values[:]
+    return view[0] + edit[0]

@@ -6,7 +6,7 @@
 
 namespace {
 
-// ---- Lanner 3.0.0 compound assignment support -------------------------------
+// ---- Lanner 4.0.0 compound assignment support -------------------------------
 // `place op= value` is lowered to `place = place op value`. The place is cloned,
 // so it must be side-effect free: calls are rejected rather than evaluated twice.
 std::unique_ptr<TypeNode> cloneTypeNodeForDesugar(const TypeNode* t);
@@ -36,6 +36,8 @@ std::unique_ptr<TypeNode> cloneTypeNodeForDesugar(const TypeNode* t) {
     }
     c->origin = t->origin;
     c->nestedOrigins = t->nestedOrigins;
+    c->nestedOriginProjections = t->nestedOriginProjections;
+    c->nestedOriginsProjectionComplete = t->nestedOriginsProjectionComplete;
     return c;
 }
 
@@ -97,6 +99,19 @@ bool Parser::match(TokenType type) {
 
 const Token& Parser::expect(TokenType type, const std::string& errMsg) {
     if (check(type)) return advance();
+    throw std::runtime_error("Parse error at " + std::to_string(peek().line) + ":" +
+                             std::to_string(peek().column) + ": " + errMsg);
+}
+
+bool Parser::isNameToken(TokenType type) {
+    return type == TokenType::Identifier || type == TokenType::Packed || type == TokenType::Align ||
+           type == TokenType::Section || type == TokenType::ThreadLocal || type == TokenType::Fn;
+}
+
+bool Parser::checkName(int offset) const { return isNameToken(peek(offset).type); }
+
+const Token& Parser::expectName(const std::string& errMsg) {
+    if (checkName()) return advance();
     throw std::runtime_error("Parse error at " + std::to_string(peek().line) + ":" +
                              std::to_string(peek().column) + ": " + errMsg);
 }
@@ -172,7 +187,7 @@ std::unique_ptr<TopLevelDecl> Parser::parseTopLevelDecl() {
         }
         return d;
     }
-    if (check(TokenType::Packed)) {
+    if (check(TokenType::Packed) && peek(1).type == TokenType::Identifier) {
         d->kind = DeclKind::Struct;
         advance();
         d->st = parseStructDecl(true);
@@ -188,7 +203,7 @@ std::unique_ptr<TopLevelDecl> Parser::parseTopLevelDecl() {
         d->en = parseEnumDecl();
         return d;
     }
-    if (check(TokenType::Identifier) && peek(1).type == TokenType::LBracket) {
+    if (checkName() && peek(1).type == TokenType::LBracket) {
         d->kind = DeclKind::Struct;
         d->st = parseStructDecl();
         return d;
@@ -205,12 +220,12 @@ std::unique_ptr<FunctionDecl> Parser::parseExternFunction() {
     fn->isUnsafe = match(TokenType::Unsafe);
     fn->line = externTok.line;
     fn->column = externTok.column;
-    fn->name = expect(TokenType::Identifier, "expected extern function name").lexeme;
+    fn->name = expectName("expected extern function name").lexeme;
     expect(TokenType::LParen, "expected '(' after extern function name");
     if (!match(TokenType::RParen)) {
         while (true) {
             Param p;
-            p.name = expect(TokenType::Identifier, "expected parameter name").lexeme;
+            p.name = expectName("expected parameter name").lexeme;
             expect(TokenType::Colon, "expected ':' after parameter name");
             p.type = parseType();
             fn->params.push_back(std::move(p));
@@ -218,7 +233,14 @@ std::unique_ptr<FunctionDecl> Parser::parseExternFunction() {
             expect(TokenType::Comma, "expected ',' between extern parameters");
         }
     }
-    fn->returnType = parseType();
+    if (check(TokenType::Newline) || isAtEnd()) {
+        fn->returnType = std::make_unique<TypeNode>();
+        fn->returnType->name = "void";
+        fn->returnType->line = peek().line;
+        fn->returnType->column = peek().column;
+    } else {
+        fn->returnType = parseType();
+    }
     return fn;
 }
 
@@ -232,7 +254,7 @@ std::unique_ptr<StaticDecl> Parser::parseExternStatic() {
     st->isThreadLocal = match(TokenType::ThreadLocal);
     st->isMutable = match(TokenType::Mut);
     st->isThreadLocal = st->isThreadLocal || match(TokenType::ThreadLocal);
-    st->name = expect(TokenType::Identifier, "expected extern static name").lexeme;
+    st->name = expectName("expected extern static name").lexeme;
     expect(TokenType::Colon, "expected ':' after extern static name");
     st->type = parseType();
     return st;
@@ -268,7 +290,7 @@ std::unique_ptr<StaticDecl> Parser::parseStaticDecl() {
     };
 
     while (parseAttribute()) {}
-    st->name = expect(TokenType::Identifier, "expected static name").lexeme;
+    st->name = expectName("expected static name").lexeme;
     while (parseAttribute()) {}
     expect(TokenType::Colon, "expected ':' after static name");
     st->type = parseType();
@@ -282,13 +304,13 @@ std::unique_ptr<StructDecl> Parser::parseStructDecl(bool packed) {
     st->line = peek().line;
     st->column = peek().column;
     st->isPacked = packed;
-    st->name = expect(TokenType::Identifier, "expected struct name").lexeme;
+    st->name = expectName("expected struct name").lexeme;
     expect(TokenType::LBracket, "expected '[' after struct name");
     if (match(TokenType::RBracket)) return st;
 
     while (true) {
         StructField f;
-        f.name = expect(TokenType::Identifier, "expected field name").lexeme;
+        f.name = expectName("expected field name").lexeme;
         expect(TokenType::Colon, "expected ':' after field name");
         f.type = parseType();
         st->fields.push_back(std::move(f));
@@ -303,7 +325,7 @@ std::unique_ptr<EnumDecl> Parser::parseEnumDecl() {
     const Token enumTok = advance();
     en->line = enumTok.line;
     en->column = enumTok.column;
-    en->name = expect(TokenType::Identifier, "expected enum name").lexeme;
+    en->name = expectName("expected enum name").lexeme;
     expect(TokenType::Colon, "expected ':' after enum name");
     expect(TokenType::Newline, "expected newline before enum body");
     expect(TokenType::NewlineIndent, "expected an indented enum body");
@@ -311,7 +333,7 @@ std::unique_ptr<EnumDecl> Parser::parseEnumDecl() {
     std::int64_t nextValue = 0;
     skipNewlines();
     while (!check(TokenType::NewlineDedent) && !isAtEnd()) {
-        const Token& nameTok = expect(TokenType::Identifier, "expected enum variant name");
+        const Token& nameTok = expectName("expected enum variant name");
         EnumVariant variant;
         variant.name = nameTok.lexeme;
         variant.value = nextValue;
@@ -339,13 +361,13 @@ std::unique_ptr<FunctionDecl> Parser::parseFunctionDecl() {
     fn->isUnsafe = match(TokenType::Unsafe);
     fn->line = peek().line;
     fn->column = peek().column;
-    fn->name = expect(TokenType::Identifier, "expected function name").lexeme;
+    fn->name = expectName("expected function name").lexeme;
     expect(TokenType::LParen, "expected '(' after function name");
 
     if (!match(TokenType::RParen)) {
         while (true) {
             Param p;
-            p.name = expect(TokenType::Identifier, "expected parameter name").lexeme;
+            p.name = expectName("expected parameter name").lexeme;
             expect(TokenType::Colon, "expected ':' after parameter name");
             p.type = parseType();
             fn->params.push_back(std::move(p));
@@ -354,7 +376,15 @@ std::unique_ptr<FunctionDecl> Parser::parseFunctionDecl() {
         }
     }
 
-    fn->returnType = parseType();
+    if (check(TokenType::Colon)) {
+        // Lanner 4.0.0: the return type may be omitted; the function then returns void.
+        fn->returnType = std::make_unique<TypeNode>();
+        fn->returnType->name = "void";
+        fn->returnType->line = peek().line;
+        fn->returnType->column = peek().column;
+    } else {
+        fn->returnType = parseType();
+    }
     expect(TokenType::Colon, "expected ':' before function body");
     fn->body = parseBlock();
     return fn;
@@ -409,7 +439,7 @@ std::unique_ptr<TypeNode> Parser::parseType() {
         }
     }
 
-    t->name = expect(TokenType::Identifier, "expected type name").lexeme;
+    t->name = expectName("expected type name").lexeme;
 
     if (match(TokenType::LBracket)) {
         if (check(TokenType::RBracket)) {
@@ -441,6 +471,27 @@ std::vector<std::unique_ptr<Stmt>> Parser::parseBlock() {
 }
 
 std::unique_ptr<Stmt> Parser::parseStmt() {
+    if (check(TokenType::Take)) {
+        const Token takeTok = advance();
+        auto condition = parseExpr();
+        if (!condition || condition->kind != ExprKind::IsMatch) {
+            throw std::runtime_error("Parse error at " + std::to_string(takeTok.line) +
+                                     ": 'take' requires a tagged payload match such as `take r is Ok(v)`");
+        }
+        if (condition->matchKind != "Ok" && condition->matchKind != "Err" && condition->matchKind != "Some") {
+            throw std::runtime_error("Parse error at " + std::to_string(takeTok.line) +
+                                     ": 'take' supports Ok, Err, or Some payloads");
+        }
+        expect(TokenType::Arrow, "expected '->' after taken payload match");
+        auto s = std::make_unique<Stmt>();
+        s->kind = StmtKind::Guard;
+        s->line = takeTok.line;
+        s->column = takeTok.column;
+        s->guardCondition = std::move(condition);
+        s->takesPayload = true;
+        s->guardBody = parseStmt();
+        return s;
+    }
     if (check(TokenType::Unsafe)) return parseUnsafeBlock();
     if (check(TokenType::If)) return parseIfStmt();
     if (check(TokenType::While)) return parseWhileStmt();
@@ -504,7 +555,7 @@ std::unique_ptr<Stmt> Parser::parseIfStmt() {
     s->body = parseBlock();
 
     if (check(TokenType::Identifier) && peek().lexeme == "elif") {
-        // Lanner 3.0.0: `elif cond:` is shorthand for `else if cond:`.
+        // Lanner 4.0.0: `elif cond:` is shorthand for `else if cond:`.
         auto nested = parseIfStmt();
         s->elseBody.push_back(std::move(nested));
     } else if (match(TokenType::Else)) {
@@ -535,11 +586,11 @@ std::unique_ptr<Stmt> Parser::parseForStmt() {
     s->kind = StmtKind::For;
     const Token forTok = advance();
     s->line = forTok.line; s->column = forTok.column;
-    s->loopVar = expect(TokenType::Identifier, "expected loop variable").lexeme;
+    s->loopVar = expectName("expected loop variable").lexeme;
     expect(TokenType::In, "expected 'in' in for loop");
     s->iterable = parseExpr();
     if (check(TokenType::DotDot) || check(TokenType::DotDotEq)) {
-        // Lanner 3.0.0: `for i in a..b:` (exclusive) and `for i in a..=b:` (inclusive).
+        // Lanner 4.0.0: `for i in a..b:` (exclusive) and `for i in a..=b:` (inclusive).
         s->rangeInclusive = advance().type == TokenType::DotDotEq;
         s->rangeEnd = parseExpr();
     }
@@ -553,7 +604,7 @@ std::unique_ptr<Stmt> Parser::parseComptimeDecl() {
     s->kind = StmtKind::ComptimeDecl;
     const Token comptimeTok = advance();
     s->line = comptimeTok.line; s->column = comptimeTok.column;
-    s->comptimeName = expect(TokenType::Identifier, "expected name after 'comptime'").lexeme;
+    s->comptimeName = expectName("expected name after 'comptime'").lexeme;
     expect(TokenType::Equals, "expected '=' in comptime declaration");
     s->comptimeValue = parseExpr();
     return s;
@@ -561,12 +612,12 @@ std::unique_ptr<Stmt> Parser::parseComptimeDecl() {
 
 std::unique_ptr<Stmt> Parser::parseAssignmentOrExpr(bool isConst) {
     const int line = peek().line;
-    if (isConst && !check(TokenType::Identifier)) {
+    if (isConst && !checkName()) {
         throw std::runtime_error("Parse error at " + std::to_string(peek().line) +
                                  ": expected name after 'const'");
     }
 
-    if (!isConst && check(TokenType::Identifier) && peek(1).type == TokenType::CompoundAssign) {
+    if (!isConst && checkName() && peek(1).type == TokenType::CompoundAssign) {
         auto s = std::make_unique<Stmt>();
         s->kind = StmtKind::Assign;
         s->line = line;
@@ -590,7 +641,7 @@ std::unique_ptr<Stmt> Parser::parseAssignmentOrExpr(bool isConst) {
         return s;
     }
 
-    if (check(TokenType::Identifier)) {
+    if (checkName()) {
         const bool typed = peek(1).type == TokenType::Colon;
         const bool plain = peek(1).type == TokenType::Equals;
         if (plain || typed || isConst) {
@@ -664,6 +715,7 @@ std::unique_ptr<Stmt> Parser::parseStmtOrGuardTail(std::unique_ptr<Expr> e) {
 std::unique_ptr<Expr> Parser::parseExpr() { return parseIsExpr(); }
 
 std::unique_ptr<Expr> Parser::parseIsExpr() {
+    ExprDepthGuard guard(*this);
     auto left = parseBinary(0);
     if (!match(TokenType::Is)) return left;
 
@@ -673,15 +725,15 @@ std::unique_ptr<Expr> Parser::parseIsExpr() {
     e->column = left->column;
     e->left = std::move(left);
 
-    if (check(TokenType::Ok) || check(TokenType::Err)) {
+    if (check(TokenType::Ok) || check(TokenType::Err) || check(TokenType::Some)) {
         e->matchKind = advance().lexeme;
     } else {
         throw std::runtime_error("Parse error at " + std::to_string(peek().line) +
-                                 ": expected Ok or Err after 'is'");
+                                 ": expected Ok, Err, or Some after 'is'");
     }
 
     expect(TokenType::LParen, "expected '(' after match kind");
-    e->bindingName = expect(TokenType::Identifier, "expected binding name").lexeme;
+    e->bindingName = expectName("expected binding name").lexeme;
     expect(TokenType::RParen, "expected ')' after binding name");
     return e;
 }
@@ -701,7 +753,8 @@ int Parser::binaryPrecedence(const std::string& op) const {
 }
 
 std::unique_ptr<Expr> Parser::parseBinary(int minPrec) {
-    auto left = parseUnary();
+    ExprDepthGuard guard(*this);
+    auto left = parseCast();
     while (true) {
         const int prec = binaryPrecedence(peek().lexeme);
         if (prec < minPrec || prec == -1) break;
@@ -720,7 +773,24 @@ std::unique_ptr<Expr> Parser::parseBinary(int minPrec) {
     return left;
 }
 
+// `as` binds looser than unary operators and tighter than binary ones, as in Rust and C:
+// `-x as i64` is `(-x) as i64`, and `a + b as i64` is `a + (b as i64)`.
+std::unique_ptr<Expr> Parser::parseCast() {
+    auto expr = parseUnary();
+    while (match(TokenType::As)) {
+        auto e = std::make_unique<Expr>();
+        e->kind = ExprKind::Cast;
+        e->line = expr->line;
+        e->column = expr->column;
+        e->value = std::move(expr);
+        e->castType = parseType();
+        expr = std::move(e);
+    }
+    return expr;
+}
+
 std::unique_ptr<Expr> Parser::parseUnary() {
+    ExprDepthGuard guard(*this);
     if (check(TokenType::Ampersand) || check(TokenType::Star) || check(TokenType::Minus) || check(TokenType::Plus) ||
         check(TokenType::Bang) || check(TokenType::Tilde)) {
         const Token tok = advance();
@@ -740,6 +810,7 @@ std::unique_ptr<Expr> Parser::parseUnary() {
 }
 
 std::unique_ptr<Expr> Parser::parsePostfix() {
+    ExprDepthGuard guard(*this);
     auto expr = parsePrimary();
     while (true) {
         if (match(TokenType::Dot)) {
@@ -748,7 +819,7 @@ std::unique_ptr<Expr> Parser::parsePostfix() {
             e->line = expr->line;
             e->column = expr->column;
             e->target = std::move(expr);
-            e->field = expect(TokenType::Identifier, "expected field name after '.'").lexeme;
+            e->field = expectName("expected field name after '.'").lexeme;
             expr = std::move(e);
         } else if (match(TokenType::LParen)) {
             auto e = std::make_unique<Expr>();
@@ -792,14 +863,6 @@ std::unique_ptr<Expr> Parser::parsePostfix() {
             e->value = std::move(expr);
             e->arena = parseExpr();
             expr = std::move(e);
-        } else if (match(TokenType::As)) {
-            auto e = std::make_unique<Expr>();
-            e->kind = ExprKind::Cast;
-            e->line = expr->line;
-            e->column = expr->column;
-            e->value = std::move(expr);
-            e->castType = parseType();
-            expr = std::move(e);
         } else {
             break;
         }
@@ -808,6 +871,7 @@ std::unique_ptr<Expr> Parser::parsePostfix() {
 }
 
 std::unique_ptr<Expr> Parser::parsePrimary() {
+    ExprDepthGuard guard(*this);
     const int line = peek().line;
 
     if (check(TokenType::IntLiteral) || check(TokenType::FloatLiteral)) {
@@ -873,8 +937,7 @@ std::unique_ptr<Expr> Parser::parsePrimary() {
         e->line = line;
         e->column = peek().column;
         if (match(TokenType::RBracket)) {
-            e->elementTypeName = expect(TokenType::Identifier,
-                                        "expected element type after '[]'").lexeme;
+            e->elementTypeName = expectName("expected element type after '[]'").lexeme;
             return e;
         }
         while (true) {
@@ -891,10 +954,10 @@ std::unique_ptr<Expr> Parser::parsePrimary() {
         return e;
     }
 
-    if (check(TokenType::Identifier)) {
+    if (checkName()) {
         const std::string name = advance().lexeme;
         if (check(TokenType::LBracket) &&
-            peek(1).type == TokenType::Identifier && peek(2).type == TokenType::Colon) {
+            checkName(1) && peek(2).type == TokenType::Colon) {
             advance(); // '['
             auto e = std::make_unique<Expr>();
             e->kind = ExprKind::StructLit;
@@ -903,8 +966,7 @@ std::unique_ptr<Expr> Parser::parsePrimary() {
             e->structName = name;
             if (!match(TokenType::RBracket)) {
                 while (true) {
-                    const std::string field = expect(TokenType::Identifier,
-                                                     "expected field name").lexeme;
+                    const std::string field = expectName("expected field name").lexeme;
                     expect(TokenType::Colon, "expected ':' after field name");
                     e->fields.emplace_back(field, parseExpr());
                     if (match(TokenType::RBracket)) break;

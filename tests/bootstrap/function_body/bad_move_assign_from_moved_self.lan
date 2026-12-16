@@ -1,0 +1,8 @@
+Point[x: i32, y: i32]
+
+main() i32:
+    source: Point = Point[x: 1, y: 2]
+    destination: Point = Point[x: 3, y: 4]
+    destination = source
+    source = source
+    return 0

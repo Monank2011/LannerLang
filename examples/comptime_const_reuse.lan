@@ -1,0 +1,15 @@
+# Regression: a comptime constant may be passed by value any number of times.
+comptime KIND_A = 1
+comptime KIND_B = 2
+
+add(total: &mut i32, kind: u8, weight: i32) void:
+    total += kind as i32 * weight
+
+main() i32:
+    total: i32 = 0
+    add(&mut total, KIND_A, 1)
+    add(&mut total, KIND_A, 2)
+    add(&mut total, KIND_B, 3)
+    add(&mut total, KIND_B, 4)
+    total != 17 -> return 1
+    return 0

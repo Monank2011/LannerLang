@@ -1,0 +1,6 @@
+makeArena() Arena:
+    return Arena.create(32)
+
+main() i32:
+    arena = makeArena()
+    return 41

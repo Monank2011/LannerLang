@@ -1,4 +1,4 @@
-# **Lanner 3.0.0 Memory Model**
+# **Lanner 4.0.0 Memory Model**
 
 Lanner's memory model is built around **ownership**, **exclusive access**, **non-owning views**, **storage origins**, and **regions**.
 
@@ -376,8 +376,30 @@ Lanner therefore relies on multiple layers of validation:
 The model is designed so that common memory errors are rejected by construction rather than left entirely to programmer discipline.
 
 
-## 25. Disjoint field projections
+## 25. Disjoint field projections and borrow-state joins
 
-Borrow checking is place-aware for structure fields. For example, `p.x` and `p.y` are different storage places and may be mutably borrowed at the same time when the projections are disjoint. A borrow of the whole `p` conflicts with both projections. Indexed and dynamically-sized regions remain conservative where element disjointness cannot be proven.
+Borrow checking is place-aware for named structure fields. For example, `p.x` and `p.y` are different storage places and may be mutably borrowed at the same time when the projections are disjoint. A borrow of the whole `p` conflicts with both projections. Ancestor/descendant paths overlap; different named siblings may remain disjoint. Indexed and dynamically-sized regions remain conservative where element disjointness cannot be proven.
+
+At structured `if` joins, both branches start from the same borrow snapshot. The checker restores that snapshot before analyzing the sibling branch, then unions borrow records from reachable fallthrough paths. A path-dependent View can therefore conservatively borrow either of the places assigned in its branches. An `if` without `else` joins the unchanged incoming state as its implicit alternative. Guard fallthrough and loops are also checked by the borrow CFG worklist, which propagates active token sets over reachable edges and backedges to a fixed point. Structured borrow snapshots remain an early-checking aid and are not treated as the final path-sensitive result.
+
+Borrow tokens carry a stable borrower identity so release of one same-place shared borrow cannot accidentally remove another token. When a nested field holds an exclusive borrow, access to a disjoint sibling is checked using that sibling's place rather than rejected solely because the root binding contains some exclusive borrow. A direct whole-binding access or a root collection access still conflicts as appropriate.
 
 Exclusive `&mut T` parameters are also lowered with LLVM `noalias`, preserving the semantic guarantee that overlapping mutable access cannot occur through safe Lanner references.
+
+
+## 26. Control-flow termination and ownership joins
+
+Short-circuit `&&` and `||` evaluate the left operand first. The right operand is conditional unless a literal Boolean left operand syntactically proves it always executes or is skipped. Ownership effects from a potentially skipped right operand join with the state from the skip path.
+
+A direct `trap()` call is a terminal operation: the production LLVM backend emits `llvm.trap` followed by `unreachable`, and the ownership CFG must not propagate that path into a later statement. This is process termination, not exception unwinding; this rule does not promise destructor execution after a trap.
+
+The ownership CFG tracks named-field moves and initialization state. Borrow checking uses a per-edge fixed-point worklist and tracks the holder of each active token across binding transfers. Source-level partial moves remain disabled until runtime destruction/drop flags can represent each field independently. Array/index ownership and borrow disjointness remain conservative, and this bounded analysis is not a general raw-pointer points-to solver.
+
+## 27. Borrow-token transfer and holder-specific cleanup
+
+A borrow has a stable token identity (`borrowerTokenId`) and a separate current holder binding (`holderBindingId`). Moving a non-Copy reference/view binding transfers the token; it does not end the loan or mint a second token. The borrow CFG records this with a `Transfer` event and updates the holder only on paths where the move executes.
+
+An End is specific to both token identity and expected holder. Thus an inner-scope cleanup End can release a loan on a path where the inner binding still owns it, but is a no-op when the same loan has been transferred into an outer binding on that path. The destination's last-use or scope-exit End then releases it. At joins, the solver preserves alternatives where the same token may be held by different bindings, so cleanup on one predecessor cannot accidentally release the transferred token on another.
+
+This is still a bounded static model. It does not establish arbitrary aliasing through raw pointers, nor does it enable partial moves. Per-field runtime drop flags and deterministic destruction remain prerequisites for allowing a field to be moved independently.
+

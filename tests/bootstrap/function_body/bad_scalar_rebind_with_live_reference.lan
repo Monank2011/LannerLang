@@ -1,0 +1,8 @@
+read_ref(value: &i32) i32:
+    return 0
+
+main() i32:
+    value: i32 = 10
+    ref: &i32 = &value
+    value = 11
+    return read_ref(ref)

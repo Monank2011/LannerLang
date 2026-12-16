@@ -1,0 +1,5 @@
+P[a: i32]
+main() i32:
+    xs: []P = []P.new()
+    p = xs.pop()
+    return 0

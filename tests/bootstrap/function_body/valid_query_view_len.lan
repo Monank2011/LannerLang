@@ -1,0 +1,5 @@
+main() i32:
+    xs = [5, 8, 13]
+    view: View[i32] = xs[0:2]
+    n: usize = view.len()
+    return n as i32

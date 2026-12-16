@@ -1,0 +1,11 @@
+takeArray68(values: []i32) void:
+    return
+
+takeResult68(value: Result[[]i32, i32]) void:
+    return
+
+main() i32:
+    result: Result[[]i32, i32] = Ok([1, 2])
+    take result is Ok(values) -> takeArray68(values)
+    takeResult68(result)
+    return 0

@@ -1,0 +1,8 @@
+consume(values: []i32) bool:
+    return true
+
+main() i32:
+    values = [4, 8]
+    flag = false
+    happened = true || (flag && consume(values))
+    return values[1]

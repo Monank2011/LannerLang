@@ -1,0 +1,23 @@
+extractConditional(usePayload: bool) []i32:
+    result: Result[[]i32, []i32] = Ok([11, 12])
+    take result is Ok(values) -> if usePayload:
+        return values
+    return [31, 32]
+
+extractMismatchFallback() []i32:
+    result: Result[[]i32, []i32] = Err([17, 18])
+    take result is Ok(values) -> if values.len() > 0:
+        return values
+    return [41, 42]
+
+main() i32:
+    fromPayload: []i32 = extractConditional(true)
+    if fromPayload.len() != 2 || fromPayload[0] != 11 || fromPayload[1] != 12:
+        return 1
+    fromFallthrough: []i32 = extractConditional(false)
+    if fromFallthrough.len() != 2 || fromFallthrough[0] != 31 || fromFallthrough[1] != 32:
+        return 2
+    fromMismatch: []i32 = extractMismatchFallback()
+    if fromMismatch.len() != 2 || fromMismatch[0] != 41 || fromMismatch[1] != 42:
+        return 3
+    return 0

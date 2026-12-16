@@ -1,0 +1,21 @@
+Pair[x: i64, y: i64]
+
+bump(value: &mut i64) void:
+    value = value + 1
+
+read(value: &i64) i64:
+    return value
+
+main() i32:
+    x: i64 = 40
+    before: i64 = read(&x)
+    bump(&mut x)
+    values: [2]i64 = [10, 20]
+    bump(&mut values[1])
+    pair: Pair = Pair[x: 5, y: 7]
+    bump(&mut pair.x)
+    if true:
+        reference: &mut i64 = &mut x
+        reference = reference + 1
+    after: i64 = read(&x)
+    return (after + before + values[1] + pair.x) as i32

@@ -1,0 +1,120 @@
+# Comptime-evaluator dump for the Lanner-written frontend. Output must be byte-identical to
+# `lanner FILE --dump-comptime` (the C++ reference). Input path: LANNER_SELFHOST_INPUT.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+import "comptime.lan"
+
+hexNibble(n: u64) u8:
+    if n < 10:
+        return (48 + n) as u8
+    return (87 + n) as u8
+
+describe(ps: &mut Parser, v: &CValue):
+    if v.tag == CV_INT:
+        writeRaw("int ")
+        writeIntRaw(v.i)
+    elif v.tag == CV_FLOAT:
+        bits: u64 = 0
+        value: f64 = v.f
+        unsafe:
+            memcpy(&raw bits, &raw value, 8)
+        writeRaw("float 0x")
+        for shift in 0..16:
+            writeByteRaw(hexNibble((bits >> (60 - shift as u64 * 4)) & 15) as i64)
+    elif v.tag == CV_BOOL:
+        if v.b:
+            writeRaw("bool true")
+        else:
+            writeRaw("bool false")
+    else:
+        writeRaw("string \"")
+        writeEscapedRange(ps, ps.strOff[v.s as usize], ps.strLen[v.s as usize])
+        writeRaw("\"")
+
+# Mirrors the fixed-array-size part of TypeChecker::validateType.
+sizeOfType(ps: &mut Parser, ev: &mut Evaluator, id: i32, declLine: i32):
+    if id < 0 || ev.failed:
+        return
+    n: usize = id as usize
+    if (ps.nodes[n].flags & 64) == 0 && ps.nodes[n].a >= 0:
+        value: CValue = evalExpr(ps, ev, ps.nodes[n].a)
+        if ev.failed:
+            return
+        if value.tag != CV_INT:
+            failPlain(ev, "fixed array size must be an integer comptime expression", declLine, false)
+            return
+        if value.i <= 0:
+            failPlain(ev, "fixed arrays must have a positive size", declLine, false)
+            return
+        writeRaw("arraysize ")
+        writeIntRaw(ps.nodes[n].line as i64)
+        writeRaw(":")
+        writeIntRaw(ps.nodes[n].col as i64)
+        writeRaw(" = ")
+        writeIntRaw(value.i)
+        writeByteRaw(10)
+    cur: i32 = ps.nodes[n].b
+    while cur >= 0:
+        sizeOfType(ps, ev, cur, declLine)
+        cur = ps.nodes[cur as usize].next
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    root: usize = ps.root as usize
+
+    cur: i32 = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        if ps.nodes[cur as usize].kind == NK_DeclComptime:
+            stmt: i32 = ps.nodes[cur as usize].a
+            evalAndDeclare(&mut ps, &mut ev, stmt)
+            if !ev.failed:
+                writeRaw("comptime ")
+                writeEscapedRange(&mut ps, ps.strOff[ps.nodes[stmt as usize].s0 as usize], ps.strLen[ps.nodes[stmt as usize].s0 as usize])
+                writeRaw(" = ")
+                describe(&mut ps, &ev.vals[ev.vals.len() - 1])
+                writeByteRaw(10)
+        cur = ps.nodes[cur as usize].next
+
+    # structs (fields), then functions (params, return type), then statics.
+    cur = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        if ps.nodes[cur as usize].kind == NK_DeclStruct:
+            fcur: i32 = ps.nodes[cur as usize].b
+            while fcur >= 0 && !ev.failed:
+                sizeOfType(&mut ps, &mut ev, ps.nodes[fcur as usize].a, ps.nodes[cur as usize].line)
+                fcur = ps.nodes[fcur as usize].next
+        cur = ps.nodes[cur as usize].next
+    cur = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        if ps.nodes[cur as usize].kind == NK_DeclFunction:
+            pcur: i32 = ps.nodes[cur as usize].b
+            while pcur >= 0 && !ev.failed:
+                sizeOfType(&mut ps, &mut ev, ps.nodes[pcur as usize].a, ps.nodes[cur as usize].line)
+                pcur = ps.nodes[pcur as usize].next
+            sizeOfType(&mut ps, &mut ev, ps.nodes[cur as usize].a, ps.nodes[cur as usize].line)
+        cur = ps.nodes[cur as usize].next
+    cur = ps.nodes[root].b
+    while cur >= 0 && !ev.failed:
+        if ps.nodes[cur as usize].kind == NK_DeclStatic:
+            sizeOfType(&mut ps, &mut ev, ps.nodes[cur as usize].a, ps.nodes[cur as usize].line)
+        cur = ps.nodes[cur as usize].next
+
+    if ev.failed:
+        writeRaw("ERROR ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 1
+    return 0

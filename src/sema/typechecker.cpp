@@ -20,6 +20,11 @@ const std::set<std::string> TypeChecker::primitiveTypes = {
 
 namespace {
 
+// Shared projection helpers are defined alongside borrow-origin analysis below.
+std::string borrowRoot(const Expr* expr);
+std::string borrowPlace(const Expr* expr);
+std::optional<std::string> namedOwnershipPath(const Symbol* symbol, const Expr* expr);
+
 bool isIntName(const std::string& n) {
     if (n == "isize" || n == "usize") return true;
     return n.size() > 1 && (n[0] == 'i' || n[0] == 'u') &&
@@ -49,10 +54,148 @@ bool capturesBackingLifetime(const TypeNode* type) {
     return false;
 }
 
+bool projectionIsSameOrChild(const std::string& parent, const std::string& candidate) {
+    return parent.empty() || candidate == parent ||
+        (candidate.size() > parent.size() && candidate.compare(0, parent.size(), parent) == 0 &&
+         candidate[parent.size()] == '.');
+}
+
+bool projectionIsChild(const std::string& parent, const std::string& candidate) {
+    return candidate.size() > parent.size() && candidate.compare(0, parent.size(), parent) == 0 &&
+           candidate[parent.size()] == '.';
+}
+
+std::string prefixedProjection(const std::string& prefix, const std::string& child) {
+    if (prefix.empty()) return child;
+    if (child.empty()) return prefix;
+    return prefix + "." + child;
+}
+
+void rememberOriginProjection(TypeNode* destination, const std::string& place,
+                              const lanner::memory::StorageOrigin& origin, bool direct,
+                              bool exclusive = false) {
+    if (!destination || !origin.valid()) return;
+    for (auto& existing : destination->nestedOriginProjections) {
+        if (existing.place == place && existing.origin.kind == origin.kind &&
+            existing.origin.binding == origin.binding) {
+            existing.direct = existing.direct || direct;
+            existing.exclusive = existing.exclusive || exclusive;
+            return;
+        }
+    }
+    destination->nestedOriginProjections.push_back(NestedOriginProjection{place, origin, direct, exclusive});
+}
+
+void refreshFlatNestedOrigins(TypeNode* destination) {
+    if (!destination || !destination->nestedOriginsProjectionComplete) return;
+    destination->nestedOrigins.clear();
+    for (const auto& projection : destination->nestedOriginProjections) {
+        rememberOrigin(destination->nestedOrigins, projection.origin);
+    }
+}
+
+void appendOpaqueOriginsAt(TypeNode* destination, const std::string& place, const TypeNode* source) {
+    if (!destination || !source) return;
+    for (const auto& origin : source->nestedOrigins) {
+        rememberOriginProjection(destination, place, origin, false);
+    }
+    // If the source has an incomplete projection map, its paths cannot prove
+    // which child contains a borrow. Collapse those facts to this subtree root.
+    if (!source->nestedOriginsProjectionComplete) {
+        for (const auto& projection : source->nestedOriginProjections) {
+            rememberOriginProjection(destination, place, projection.origin, false, projection.exclusive);
+        }
+    }
+    // Generic payloads (e.g. Result/Optional) can contain views/references even
+    // when the wrapper has no named-field projection map. Conservatively attach
+    // all such origins to the wrapper's field path rather than losing them.
+    std::function<void(const TypeNode*)> collectPayload = [&](const TypeNode* payload) {
+        if (!payload) return;
+        if (capturesBackingLifetime(payload)) {
+            rememberOriginProjection(destination, place, payload->origin, false,
+                                     payload->name == "EditView" || payload->isMutable);
+        }
+        for (const auto& origin : payload->nestedOrigins) {
+            rememberOriginProjection(destination, place, origin, false);
+        }
+        for (const auto& projection : payload->nestedOriginProjections) {
+            rememberOriginProjection(destination, place, projection.origin, false);
+        }
+        for (const auto& generic : payload->generics) collectPayload(generic.get());
+    };
+    for (const auto& generic : source->generics) collectPayload(generic.get());
+}
+
+void appendOriginsAtProjection(TypeNode* destination, const std::string& place, const TypeNode* source) {
+    if (!destination || !source) return;
+    if (capturesBackingLifetime(source)) {
+        rememberOriginProjection(destination, place, source->origin, true,
+                                 source->name == "EditView" || source->isMutable);
+    }
+    if (source->nestedOriginsProjectionComplete) {
+        for (const auto& projection : source->nestedOriginProjections) {
+            rememberOriginProjection(destination, prefixedProjection(place, projection.place),
+                                     projection.origin, projection.direct, projection.exclusive);
+        }
+    } else {
+        appendOpaqueOriginsAt(destination, place, source);
+    }
+}
+
 void mergeNestedOrigins(TypeNode* destination, const TypeNode* source) {
     if (!destination || !source) return;
     if (capturesBackingLifetime(source)) rememberOrigin(destination->nestedOrigins, source->origin);
     for (const auto& origin : source->nestedOrigins) rememberOrigin(destination->nestedOrigins, origin);
+}
+
+// Projects the provenance of one field out of an aggregate. When the source's
+// mapping is complete, sibling origins are excluded. Opaque origins attached to
+// an ancestor remain conservative because their actual field is not known.
+void projectNestedOrigins(TypeNode* destination, const TypeNode* source, const std::string& field) {
+    if (!destination || !source) return;
+    if (!source->nestedOriginsProjectionComplete) {
+        mergeNestedOrigins(destination, source);
+        return;
+    }
+
+    destination->nestedOriginsProjectionComplete = true;
+    destination->nestedOriginProjections.clear();
+    destination->nestedOrigins.clear();
+    bool selectedDirectOrigin = false;
+    for (const auto& projection : source->nestedOriginProjections) {
+        if (projection.place == field) {
+            if (projection.direct && capturesBackingLifetime(destination)) {
+                destination->origin = projection.origin;
+                selectedDirectOrigin = true;
+            } else {
+                rememberOriginProjection(destination, "", projection.origin, false, projection.exclusive);
+            }
+        } else if (projectionIsChild(field, projection.place)) {
+            rememberOriginProjection(destination, projection.place.substr(field.size() + 1),
+                                     projection.origin, projection.direct, projection.exclusive);
+        } else if (!projection.direct && projectionIsSameOrChild(projection.place, field)) {
+            // Empty/coarse ancestor paths represent origins somewhere inside the
+            // subtree; projecting further cannot soundly discard them.
+            rememberOriginProjection(destination, "", projection.origin, false, projection.exclusive);
+        }
+    }
+    if (capturesBackingLifetime(destination) && !selectedDirectOrigin) destination->origin = {};
+    refreshFlatNestedOrigins(destination);
+}
+
+void replaceNestedOriginsAtProjection(TypeNode* destination, const std::string& place,
+                                     const TypeNode* source) {
+    if (!destination || !source) return;
+    if (!destination->nestedOriginsProjectionComplete) {
+        mergeNestedOrigins(destination, source);
+        return;
+    }
+    auto& projections = destination->nestedOriginProjections;
+    projections.erase(std::remove_if(projections.begin(), projections.end(), [&](const auto& projection) {
+        return projectionIsSameOrChild(place, projection.place);
+    }), projections.end());
+    appendOriginsAtProjection(destination, place, source);
+    refreshFlatNestedOrigins(destination);
 }
 
 bool hasShortLivedNestedOrigin(const TypeNode* type) {
@@ -100,6 +243,19 @@ int integerBits(const std::string& n) {
 
 bool isSignedInteger(const std::string& n) {
     return isIntName(n) && n != "usize" && n[0] == 'i';
+}
+
+std::uint64_t parseUnsignedLiteralText(const std::string& s);
+
+// True when an integer literal fits in 64 bits. Every context needs this: an untyped initialiser and a range
+// start have no type to check the value against, so the 64-bit bound is their only check.
+bool literalFitsU64Text(const std::string& s) {
+    try {
+        (void)parseUnsignedLiteralText(s);
+        return true;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
 }
 
 std::uint64_t parseUnsignedLiteralText(const std::string& s) {
@@ -157,8 +313,11 @@ std::unique_ptr<TypeNode> TypeChecker::cloneType(const TypeNode* type) const {
     c->isMutable = type->isMutable;
     c->isRawPointer = type->isRawPointer;
     c->isUnsafeFunction = type->isUnsafeFunction;
+    c->isUntypedLiteral = type->isUntypedLiteral;
     c->origin = type->origin;
     c->nestedOrigins = type->nestedOrigins;
+    c->nestedOriginProjections = type->nestedOriginProjections;
+    c->nestedOriginsProjectionComplete = type->nestedOriginsProjectionComplete;
     for (const auto& g : type->generics) c->generics.push_back(cloneType(g.get()));
     return c;
 }
@@ -205,6 +364,17 @@ bool TypeChecker::typesEqual(const TypeNode* a, const TypeNode* b) {
         if (!typesEqual(a->generics[i].get(), b->generics[i].get())) return false;
     }
     return true;
+}
+
+void TypeChecker::rejectStaticMove(const Expr* value) {
+    if (!value || value->kind != ExprKind::Identifier) return;
+    // Statics are registered as symbols too; only a symbol flagged isStatic is a global, so a local
+    // that shadows nothing and a local binding are never affected.
+    const Symbol* sym = symbols.resolve(value->strValue);
+    if (!sym || !sym->isStatic || !sym->type) return;
+    if (!isCopyType(sym->type)) {
+        error(value, "cannot move '" + value->strValue + "' out of a static: a non-Copy static can't give up ownership");
+    }
 }
 
 bool TypeChecker::isCopyType(const TypeNode* type) {
@@ -282,21 +452,86 @@ bool TypeChecker::requiresOwnershipTransfer(const TypeNode* type) const {
 
 void TypeChecker::rejectBorrowedOwnerProjection(const Expr* expr, const TypeNode* type, const char* context) const {
     if (!expr || !requiresOwnershipTransfer(type)) return;
+#ifdef LANNER_TEST_ENABLE_NAMED_FIELD_MOVES
+    // This macro is compiled only into the dedicated, non-installed regression
+    // compiler target. It permits a named field of an owned local to cross an
+    // ownership-transfer boundary so the real typechecker + LLVM drop-flag
+    // lowering can be exercised end-to-end. The production target never defines
+    // this macro and continues to reject source-level partial moves.
+    if (expr->kind == ExprKind::FieldAccess) {
+        const std::string rootName = borrowRoot(expr);
+        const auto* root = rootName.empty() ? nullptr : symbols.resolve(rootName);
+        if (root && root->type && !root->type->isReference &&
+            namedOwnershipPath(root, expr).has_value()) {
+            return;
+        }
+    }
+#endif
     if (expr->kind == ExprKind::FieldAccess) {
         // Nominal constants such as `MoveError.NoLegalMoves` use the same AST shape
         // as field access, but they do not project storage and therefore do not move.
         if (expr->target && expr->target->kind == ExprKind::Identifier &&
             !symbols.resolve(expr->target->strValue) &&
             (structs.count(expr->target->strValue) || enums.count(expr->target->strValue))) return;
-        error(expr, std::string(context) + " cannot implicitly move a non-copy field/index value; move from an owning local instead");
+        error(expr, std::string(context) + " can't move a value out of a struct field or array element here; first copy it into a local variable and use that instead");
     }
     if (expr->kind == ExprKind::Index) {
-        error(expr, std::string(context) + " cannot implicitly move a non-copy field/index value; move from an owning local instead");
+        error(expr, std::string(context) + " can't move a value out of a struct field or array element here; first copy it into a local variable and use that instead");
     }
 }
 
-void TypeChecker::rejectMoveWhileBorrowed(const Symbol* source, const Expr* expr, const char* context) const {
+std::optional<std::size_t> TypeChecker::scopeDepthOfBinding(const Symbol* symbol) const {
+    if (!symbol) return std::nullopt;
+    std::size_t depth = symbols.depth();
+    const Scope* scope = symbols.currentScope();
+    while (scope) {
+        if (depth > 0) --depth;
+        for (const auto& [name, candidate] : scope->entries()) {
+            (void)name;
+            if (candidate.bindingId == symbol->bindingId) return depth;
+        }
+        scope = scope->parent();
+    }
+    return std::nullopt;
+}
+
+void TypeChecker::rejectScopedBorrowEscape(const TypeNode* type, std::size_t destinationDepth,
+                                            const Expr* expr, const char* context) const {
+    if (!type) return;
+    std::vector<lanner::memory::StorageOrigin> localOrigins;
+    const auto rememberLocal = [&](const lanner::memory::StorageOrigin& origin) {
+        if (origin.kind != lanner::memory::StorageOriginKind::Local || origin.binding.empty()) return;
+        if (std::none_of(localOrigins.begin(), localOrigins.end(), [&](const auto& prior) {
+                return prior.binding == origin.binding;
+            })) {
+            localOrigins.push_back(origin);
+        }
+    };
+    std::function<void(const TypeNode*)> collect = [&](const TypeNode* node) {
+        if (!node) return;
+        if (capturesBackingLifetime(node)) rememberLocal(node->origin);
+        for (const auto& origin : node->nestedOrigins) rememberLocal(origin);
+        for (const auto& projection : node->nestedOriginProjections) rememberLocal(projection.origin);
+        for (const auto& generic : node->generics) collect(generic.get());
+    };
+    collect(type);
+
+    for (const auto& origin : localOrigins) {
+        const auto* source = symbols.resolve(origin.binding);
+        const auto sourceDepth = scopeDepthOfBinding(source);
+        // A Local origin must still resolve while it is used. If it does not,
+        // its storage scope has already ended (or the name was shadowed in a
+        // way that cannot prove the origin), so retain the fail-closed rule.
+        if (!source || !sourceDepth || *sourceDepth > destinationDepth) {
+            error(expr, std::string(context) + " would let a borrow of shorter-lived local storage '" +
+                        origin.binding + "' escape its scope");
+        }
+    }
+}
+
+void TypeChecker::rejectMoveWhileBorrowed(const Symbol* source, const Expr* expr, const char* context) {
     if (!source) return;
+    recordBorrowAccess(source, lanner::sema::BorrowCfgEventKind::Move, expr, source->name);
     if (!lanner::memory::mayMove(source->memory)) {
         error(expr, std::string(context) + " cannot move borrowed value '" + source->name + "'");
     }
@@ -337,11 +572,14 @@ bool TypeChecker::compatible(const TypeNode* actual, const TypeNode* expected) c
     }
 
     // Untyped integer/float literals receive contextual primitive numeric types.
-    if (actual->name == "i32" && !actual->isArray && !actual->isReference && !actual->isOptional &&
+    // Only literal-derived types carry isUntypedLiteral; a value whose declared
+    // type is i32/f64 must never silently convert into a different numeric type
+    // (`u: u32 = v` with `v: i32`, `xs.push(v)` into `[]u64`, ... are errors).
+    if (actual->isUntypedLiteral && actual->name == "i32" && !actual->isArray && !actual->isReference && !actual->isOptional &&
         !expected->isArray && !expected->isReference && !expected->isOptional && isIntName(expected->name)) {
         return true;
     }
-    if (actual->name == "f64" && !actual->isArray && !actual->isReference && !actual->isOptional &&
+    if (actual->isUntypedLiteral && actual->name == "f64" && !actual->isArray && !actual->isReference && !actual->isOptional &&
         !expected->isArray && !expected->isReference && !expected->isOptional &&
         (expected->name == "f32" || expected->name == "f64")) {
         return true;
@@ -536,10 +774,12 @@ void TypeChecker::checkStaticDecl(StaticDecl& st) {
             throw std::runtime_error("static '" + st.name + "' must use a compile-time constant initializer at line " +
                                      std::to_string(st.line));
         }
-        auto actual = checkExpr(st.value.get(), st.type.get());
-        if (!compatible(actual.get(), st.type.get())) {
-            throw std::runtime_error("static '" + st.name + "' initializer has type " + typeToString(actual.get()) +
-                                     ", expected " + typeToString(st.type.get()));
+        if (!declarationsOnly) {
+            auto actual = checkExpr(st.value.get(), st.type.get());
+            if (!compatible(actual.get(), st.type.get())) {
+                throw std::runtime_error("static '" + st.name + "' initializer has type " + typeToString(actual.get()) +
+                                         ", expected " + typeToString(st.type.get()));
+            }
         }
     }
     Symbol sym;
@@ -618,6 +858,23 @@ void TypeChecker::registerTopLevel(Program& program) {
     for (const auto& [_, st] : statics) checkStaticDecl(*st);
 }
 
+void TypeChecker::checkDeclarations(Program& program) {
+    ComptimeEvaluator evaluator(symbols);
+    for (auto& d : program.decls) {
+        if (d->kind == DeclKind::ComptimeGlobal) {
+            evaluator.evaluateAndDeclare(d->comptimeGlobal.get());
+        }
+    }
+    declarationsOnly = true;
+    try {
+        registerTopLevel(program);
+    } catch (...) {
+        declarationsOnly = false;
+        throw;
+    }
+    declarationsOnly = false;
+}
+
 void TypeChecker::checkProgram(Program& program) {
     ComptimeEvaluator evaluator(symbols);
     for (auto& d : program.decls) {
@@ -635,12 +892,21 @@ void TypeChecker::checkProgram(Program& program) {
     // cycle simply has no provenance until the language grows a recursive lifetime
     // model, so we conservatively leave that cycle unannotated.
     std::map<std::string, int> visitState;
+    // This call-graph walker recurses once per AST node without a depth bound;
+    // a long operator chain (`1+1+1...`) used to overflow the C++ stack here
+    // before checkExpr's own guard ever ran. Bound it like every other walker.
+    int visitDepth = 0;
     std::function<void(const Expr*)> visitExpr;
     std::function<void(const Stmt*)> visitStmt;
     std::function<void(FunctionDecl*)> visitFunction;
 
     visitExpr = [&](const Expr* expr) {
         if (!expr) return;
+        if (++visitDepth > 4096) {
+            throw std::runtime_error("Type error at " + std::to_string(expr->line) + ":" +
+                                     std::to_string(expr->column) + ": expression nesting is too deep");
+        }
+        struct VisitRollback { int& d; ~VisitRollback() { --d; } } rollback{visitDepth};
         if (expr->kind == ExprKind::Call && expr->callee &&
             expr->callee->kind == ExprKind::Identifier) {
             auto it = functions.find(expr->callee->strValue);
@@ -658,6 +924,11 @@ void TypeChecker::checkProgram(Program& program) {
 
     visitStmt = [&](const Stmt* stmt) {
         if (!stmt) return;
+        if (++visitDepth > 4096) {
+            throw std::runtime_error("Type error at " + std::to_string(stmt->line) + ":" +
+                                     std::to_string(stmt->column) + ": statement nesting is too deep");
+        }
+        struct VisitRollback { int& d; ~VisitRollback() { --d; } } rollback{visitDepth};
         visitExpr(stmt->expr.get());
         visitExpr(stmt->assignValue.get());
         visitExpr(stmt->iterable.get());
@@ -686,35 +957,852 @@ void TypeChecker::checkProgram(Program& program) {
     }
 }
 
-bool TypeChecker::alwaysTerminates(const Stmt* stmt) const {
-    if (!stmt) return false;
-    if (stmt->kind == StmtKind::Return || stmt->kind == StmtKind::Break || stmt->kind == StmtKind::Continue) return true;
-    if (stmt->kind == StmtKind::UnsafeBlock) {
-        if (stmt->body.empty()) return false;
-        return alwaysTerminates(stmt->body.back().get());
+TypeChecker::OwnershipSnapshot TypeChecker::joinOwnershipSnapshots(
+    const OwnershipSnapshot& left, const OwnershipSnapshot& right) {
+    OwnershipSnapshot joined;
+    joined.bindings = left.bindings;
+    for (const auto& [bindingId, rightState] : right.bindings) {
+        const auto it = joined.bindings.find(bindingId);
+        if (it == joined.bindings.end()) {
+            joined.bindings.emplace(bindingId, rightState);
+        } else if (it->second != rightState) {
+            it->second = lanner::memory::OwnershipState::MaybeMoved;
+        }
     }
-    if (stmt->kind != StmtKind::If || stmt->elseBody.empty()) return false;
-    if (stmt->body.empty() || stmt->elseBody.empty()) return false;
-    return alwaysTerminates(stmt->body.back().get()) && alwaysTerminates(stmt->elseBody.back().get());
+    joined.places = lanner::sema::joinOwnershipPlaceStates(left.places, right.places);
+    // Root entries in the shared place map must reflect the joined direct
+    // binding states. Descendant entries stay independent of those roots.
+    for (const auto& [bindingId, state] : joined.bindings) {
+        joined.places[lanner::sema::OwnershipPlaceKey{bindingId, {}}] = state;
+    }
+    return joined;
+}
+
+TypeChecker::BorrowSnapshot TypeChecker::snapshotBorrowState() const {
+    BorrowSnapshot snapshot;
+    for (const Scope* scope = symbols.currentScope(); scope; scope = scope->parent()) {
+        for (const auto& [_, sym] : scope->entries()) {
+            if (sym.bindingId == 0) continue;
+            auto& entry = snapshot[sym.bindingId];
+            if (sym.memory.borrow) entry.held.push_back(*sym.memory.borrow);
+            entry.held.insert(entry.held.end(), sym.memory.alternateBorrows.begin(),
+                              sym.memory.alternateBorrows.end());
+            entry.active = sym.memory.activeBorrows;
+        }
+    }
+    return snapshot;
+}
+
+TypeChecker::BorrowSnapshot TypeChecker::joinBorrowSnapshots(
+    const BorrowSnapshot& left, const BorrowSnapshot& right) {
+    // A borrow that is active on either reachable predecessor must be assumed
+    // active after the join. Records include borrower-token identity so two
+    // same-place shared borrows are not accidentally collapsed into one.
+    const auto sameRecord = [](const lanner::memory::BorrowRecord& a,
+                               const lanner::memory::BorrowRecord& b) {
+        return a.mode == b.mode && a.origin.kind == b.origin.kind &&
+               a.origin.binding == b.origin.binding && a.ownerBinding == b.ownerBinding &&
+               a.place == b.place && a.ownerId == b.ownerId &&
+               a.borrowerTokenId == b.borrowerTokenId &&
+               (a.holderBindingId ? a.holderBindingId : a.borrowerTokenId) ==
+                   (b.holderBindingId ? b.holderBindingId : b.borrowerTokenId);
+    };
+    const auto addUnique = [&](std::vector<lanner::memory::BorrowRecord>& to,
+                               const std::vector<lanner::memory::BorrowRecord>& from) {
+        for (const auto& record : from) {
+            if (std::none_of(to.begin(), to.end(), [&](const auto& prior) {
+                    return sameRecord(prior, record);
+                })) {
+                to.push_back(record);
+            }
+        }
+    };
+
+    BorrowSnapshot joined = left;
+    for (const auto& [bindingId, rightEntry] : right) {
+        auto& entry = joined[bindingId];
+        addUnique(entry.held, rightEntry.held);
+        addUnique(entry.active, rightEntry.active);
+    }
+    return joined;
+}
+
+void TypeChecker::restoreBorrowState(const BorrowSnapshot& snapshot) {
+    // First clear the active borrow state of every currently visible binding,
+    // including bindings created on the just-analyzed sibling path. Then replay
+    // the immutable snapshot by stable binding identity.
+    for (const Scope* scope = symbols.currentScope(); scope; scope = scope->parent()) {
+        for (const auto& [_, view] : scope->entries()) {
+            if (view.bindingId == 0) continue;
+            if (auto* sym = symbols.resolveBinding(view.bindingId)) {
+                sym->memory.borrow.reset();
+                sym->memory.alternateBorrows.clear();
+                sym->memory.activeBorrows.clear();
+            }
+        }
+    }
+    for (const auto& [bindingId, entry] : snapshot) {
+        auto* sym = symbols.resolveBinding(bindingId);
+        if (!sym) continue; // a branch-local binding left scope
+        if (!entry.held.empty()) {
+            sym->memory.borrow = entry.held.front();
+            sym->memory.alternateBorrows.assign(entry.held.begin() + 1, entry.held.end());
+        }
+        sym->memory.activeBorrows = entry.active;
+    }
+}
+
+void TypeChecker::mergeFlowOutcomes(FlowOutcomes& destination, const FlowOutcomes& source) {
+    destination.fallsThrough = destination.fallsThrough || source.fallsThrough;
+    const auto mergeOne = [](std::optional<OwnershipSnapshot>& into,
+                             const std::optional<OwnershipSnapshot>& from) {
+        if (!from) return;
+        if (!into) into = *from;
+        else into = TypeChecker::joinOwnershipSnapshots(*into, *from);
+    };
+    mergeOne(destination.fallthrough, source.fallthrough);
+    mergeOne(destination.returns, source.returns);
+    mergeOne(destination.breaks, source.breaks);
+    mergeOne(destination.continues, source.continues);
+}
+
+void TypeChecker::recordOwnershipEvent(const Symbol* symbol, OwnershipTraceKind kind, int line,
+                                       const Expr* sourceExpression) {
+    if (!symbol || symbol->bindingId == 0 || !currentOwnershipTraceStmt) return;
+    if (line == 0) line = currentOwnershipTraceStmt->line;
+    lanner::sema::OwnershipEvent event{kind, symbol->bindingId, symbol->name, line, sourceExpression, {}};
+    if (sourceExpression) {
+        // Only named field chains are tracked as individual places. Array/index
+        // and slice paths collapse to the root binding until alias/disjointness
+        // analysis can prove their relationship soundly.
+        if (const auto path = namedOwnershipPath(symbol, sourceExpression)) event.placePath = *path;
+    }
+    ownershipTrace[currentOwnershipTraceStmt].push_back(std::move(event));
+}
+
+void TypeChecker::recordBorrowEvent(lanner::sema::BorrowCfgEvent event) {
+    if (!currentBorrowTraceStmt) return;
+    if (event.line == 0) event.line = currentBorrowTraceStmt->line;
+    borrowTrace[currentBorrowTraceStmt].push_back(std::move(event));
+}
+
+void TypeChecker::recordBorrowAccess(const Symbol* owner,
+                                     lanner::sema::BorrowCfgEventKind kind,
+                                     const Expr* expr, const std::string& requestedPlace) {
+    if (!owner || owner->bindingId == 0 || !currentBorrowTraceStmt) return;
+    const std::string place = requestedPlace.empty()
+        ? (expr ? borrowPlace(expr) : owner->name) : requestedPlace;
+
+    const auto emit = [&](std::uint64_t ownerId, const std::string& ownerName,
+                          const std::string& effectivePlace, std::uint64_t throughToken) {
+        lanner::sema::BorrowCfgEvent event;
+        event.kind = kind;
+        event.ownerBindingId = ownerId;
+        event.ownerName = ownerName;
+        event.place = effectivePlace;
+        event.throughBorrowerTokenId = throughToken;
+        event.line = expr ? expr->line : currentBorrowTraceStmt->line;
+        event.sourceExpression = expr;
+        recordBorrowEvent(std::move(event));
+    };
+
+    std::vector<lanner::memory::BorrowRecord> held;
+    if (owner->memory.borrow) held.push_back(*owner->memory.borrow);
+    held.insert(held.end(), owner->memory.alternateBorrows.begin(),
+                owner->memory.alternateBorrows.end());
+    if (!held.empty()) {
+        for (const auto& record : held) {
+            std::string suffix;
+            if (place == owner->name) {
+                suffix.clear();
+            } else if (place.size() > owner->name.size() &&
+                       place.compare(0, owner->name.size(), owner->name) == 0 &&
+                       (place[owner->name.size()] == '.' || place[owner->name.size()] == '[')) {
+                suffix = place.substr(owner->name.size());
+            }
+            emit(record.ownerId, record.ownerBinding,
+                 record.place + suffix, record.borrowerTokenId);
+        }
+        return;
+    }
+    emit(owner->bindingId, owner->name, place, 0);
+}
+
+void TypeChecker::markOwnershipMoved(Symbol* symbol, const Expr* cause) {
+    if (!symbol) return;
+    const auto path = cause ? namedOwnershipPath(symbol, cause) : std::nullopt;
+    if (symbol->memory.ownership == lanner::memory::OwnershipState::Live) {
+        OwnershipTraceKind kind = OwnershipTraceKind::Move;
+        // A consuming `take` guard only transfers the whole sum value on the
+        // matching tag edge. Keep this event conditional instead of executing
+        // it before the guard branches.
+        if (currentOwnershipTraceStmt &&
+            currentOwnershipTraceStmt->kind == StmtKind::Guard &&
+            currentOwnershipTraceStmt->takesPayload &&
+            currentOwnershipTraceStmt->guardCondition &&
+            currentOwnershipTraceStmt->guardCondition->kind == ExprKind::IsMatch &&
+            currentOwnershipTraceStmt->guardCondition->left &&
+            currentOwnershipTraceStmt->guardCondition->left->kind == ExprKind::Identifier &&
+            currentOwnershipTraceStmt->guardCondition->left->strValue == symbol->name) {
+            kind = OwnershipTraceKind::ConditionalMove;
+        }
+        recordOwnershipEvent(symbol, kind, cause ? cause->line : 0, cause);
+    }
+    if (path && !path->empty()) {
+        // A projected move keeps the parent binding and disjoint siblings
+        // independently live. The frontend rejection gate still prevents
+        // source programs from reaching this path until sanitizer coverage is
+        // enabled for actual partial moves.
+        lanner::sema::moveOwnershipPlace(immediateOwnershipPlaces, symbol->bindingId, *path);
+    } else {
+        lanner::sema::moveOwnershipPlace(immediateOwnershipPlaces, symbol->bindingId, {});
+        symbol->memory.markMoved();
+    }
+}
+
+void TypeChecker::markOwnershipLive(Symbol* symbol, int line) {
+    if (!symbol) return;
+    // Record an assignment even when the first-pass state was already Live.
+    // On a loop backedge the same assignment can be the operation that safely
+    // reinitializes a Moved/MaybeMoved binding on every later iteration.
+    recordOwnershipEvent(symbol, OwnershipTraceKind::Initialize, line);
+    lanner::sema::initializeOwnershipPlace(immediateOwnershipPlaces, symbol->bindingId, {});
+    symbol->memory.markLive();
+}
+
+void TypeChecker::trackOwnershipBinding(const Symbol* symbol) {
+    if (!symbol || symbol->bindingId == 0) return;
+    immediateOwnershipPlaces[lanner::sema::OwnershipPlaceKey{symbol->bindingId, {}}] =
+        symbol->memory.ownership;
+}
+
+void TypeChecker::validateOwnershipRead(const Expr* expr) const {
+    if (!expr) return;
+    if (expr->kind == ExprKind::Identifier) {
+        const auto* symbol = symbols.resolve(expr->strValue);
+        if (!symbol || symbol->isComptime || !symbol->type || symbol->type->isRawPointer) return;
+        if (symbol->memory.isMoved()) error(expr, "'" + expr->strValue + "' was already moved, so it can't be used here");
+        if (ownershipProjectionBaseDepth > 0) return;
+        const auto observed = lanner::sema::observedOwnershipPlaceState(
+            immediateOwnershipPlaces, symbol->bindingId, {});
+        if (observed != lanner::memory::OwnershipState::Live) {
+            error(expr, "'" + expr->strValue + "' was already moved, so it can't be used here");
+        }
+        return;
+    }
+    if (expr->kind != ExprKind::FieldAccess) return;
+
+    const std::string rootName = borrowRoot(expr);
+    const auto* symbol = rootName.empty() ? nullptr : symbols.resolve(rootName);
+    const auto path = namedOwnershipPath(symbol, expr);
+    if (!symbol || !path) return;
+    const auto observed = ownershipProjectionBaseDepth > 0
+        ? lanner::sema::effectiveOwnershipPlaceState(immediateOwnershipPlaces,
+                                                     symbol->bindingId, *path)
+        : lanner::sema::observedOwnershipPlaceState(immediateOwnershipPlaces,
+                                                    symbol->bindingId, *path);
+    if (observed != lanner::memory::OwnershipState::Live) {
+        const std::string displayPlace = path->empty() ? rootName : rootName + "." + *path;
+        error(expr, "'" + displayPlace + "' was already moved, so it can't be used here");
+    }
+}
+
+void TypeChecker::verifyFunctionOwnershipCfg(const FunctionDecl& fn,
+                                            const OwnershipSnapshot& initialState) {
+    using Graph = lanner::sema::OwnershipCfgGraph;
+    using NodeId = std::size_t;
+    constexpr NodeId noNode = std::numeric_limits<NodeId>::max();
+
+    Graph graph;
+    const auto addNode = [&graph](std::vector<lanner::sema::OwnershipEvent> events,
+                                  int line) -> NodeId {
+        graph.nodes.push_back(lanner::sema::OwnershipCfgNode{std::move(events), {}, line, {}});
+        return graph.nodes.size() - 1;
+    };
+    const auto addEdge = [&graph, noNode](NodeId from, NodeId to) {
+        if (from != noNode && to != noNode) graph.nodes[from].successors.push_back(to);
+    };
+    const auto eventsFor = [this](const Stmt* stmt) {
+        const auto it = ownershipTrace.find(stmt);
+        return it == ownershipTrace.end()
+            ? std::vector<lanner::sema::OwnershipEvent>{}
+            : it->second;
+    };
+    const auto ordinaryEvents = [](const std::vector<lanner::sema::OwnershipEvent>& events) {
+        std::vector<lanner::sema::OwnershipEvent> result;
+        for (const auto& event : events) {
+            if (event.kind != OwnershipTraceKind::ConditionalMove &&
+                event.kind != OwnershipTraceKind::ConditionalInitialize &&
+                event.kind != OwnershipTraceKind::LoopInitialize) {
+                result.push_back(event);
+            }
+        }
+        return result;
+    };
+    const auto conditionalEvents = [](const std::vector<lanner::sema::OwnershipEvent>& events) {
+        std::vector<lanner::sema::OwnershipEvent> result;
+        for (auto event : events) {
+            if (event.kind == OwnershipTraceKind::ConditionalMove) {
+                event.kind = OwnershipTraceKind::Move;
+                result.push_back(std::move(event));
+            } else if (event.kind == OwnershipTraceKind::ConditionalInitialize) {
+                event.kind = OwnershipTraceKind::Initialize;
+                result.push_back(std::move(event));
+            }
+        }
+        return result;
+    };
+    const auto loopInitializers = [](const std::vector<lanner::sema::OwnershipEvent>& events) {
+        std::vector<lanner::sema::OwnershipEvent> result;
+        for (auto event : events) {
+            if (event.kind == OwnershipTraceKind::LoopInitialize) {
+                event.kind = OwnershipTraceKind::Initialize;
+                result.push_back(std::move(event));
+            }
+        }
+        return result;
+    };
+
+    using ExprEventMap = std::map<const Expr*, std::vector<lanner::sema::OwnershipEvent>>;
+    using BorrowExprEventMap = std::map<const Expr*, std::vector<lanner::sema::BorrowCfgEvent>>;
+    struct StatementTrace {
+        std::vector<const Expr*> roots;
+        ExprEventMap expressionEvents;
+        std::vector<lanner::sema::OwnershipEvent> statementEvents;
+        BorrowExprEventMap borrowExpressionEvents;
+        std::vector<lanner::sema::BorrowCfgEvent> borrowStatementEvents;
+        std::vector<lanner::sema::BorrowCfgEvent> borrowConditionalEvents;
+        std::vector<lanner::sema::BorrowCfgEvent> borrowScopeExitEvents;
+        std::vector<lanner::sema::BorrowCfgEvent> borrowIterationBeginEvents;
+        bool hasShortCircuit = false;
+    };
+
+    const auto expressionChildren = [this](const Expr* expr) {
+        std::vector<const Expr*> children;
+        if (!expr) return children;
+        switch (expr->kind) {
+            case ExprKind::BinaryOp:
+                if (expr->left) children.push_back(expr->left.get());
+                if (expr->right) children.push_back(expr->right.get());
+                break;
+            case ExprKind::UnaryOp:
+            case ExprKind::Reference:
+            case ExprKind::Cast:
+            case ExprKind::OkLit:
+            case ExprKind::ErrLit:
+                if (expr->value) children.push_back(expr->value.get());
+                break;
+            case ExprKind::Call:
+                if (expr->callee) children.push_back(expr->callee.get());
+                for (const auto& arg : expr->args) if (arg) children.push_back(arg.get());
+                break;
+            case ExprKind::FieldAccess:
+                if (expr->target) children.push_back(expr->target.get());
+                break;
+            case ExprKind::StructLit: {
+                // Struct construction type-checks in declaration-field order, not
+                // necessarily source spelling order. Preserve that event order here.
+                const auto st = structs.find(expr->structName);
+                if (st != structs.end()) {
+                    for (const auto& declaredField : st->second->fields) {
+                        for (const auto& supplied : expr->fields) {
+                            if (supplied.first == declaredField.name && supplied.second) {
+                                children.push_back(supplied.second.get());
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& field : expr->fields) if (field.second) children.push_back(field.second.get());
+                }
+                break;
+            }
+            case ExprKind::ArrayLit:
+                for (const auto& arg : expr->args) if (arg) children.push_back(arg.get());
+                break;
+            case ExprKind::ArenaAlloc:
+                if (expr->value) children.push_back(expr->value.get());
+                if (expr->arena) children.push_back(expr->arena.get());
+                break;
+            case ExprKind::IsMatch:
+                if (expr->left) children.push_back(expr->left.get());
+                if (expr->right) children.push_back(expr->right.get());
+                break;
+            case ExprKind::Index:
+            case ExprKind::Slice:
+                if (expr->target) children.push_back(expr->target.get());
+                for (const auto& arg : expr->args) if (arg) children.push_back(arg.get());
+                break;
+            default:
+                break;
+        }
+        return children;
+    };
+
+    const auto statementRoots = [](const Stmt* stmt) {
+        std::vector<const Expr*> roots;
+        if (!stmt) return roots;
+        switch (stmt->kind) {
+            case StmtKind::ExprStmt:
+            case StmtKind::Return:
+            case StmtKind::If:
+            case StmtKind::While:
+                if (stmt->expr) roots.push_back(stmt->expr.get());
+                break;
+            case StmtKind::Assign:
+            case StmtKind::ConstAssign:
+                if (stmt->expr) roots.push_back(stmt->expr.get());
+                if (stmt->assignValue) roots.push_back(stmt->assignValue.get());
+                break;
+            case StmtKind::For:
+                if (stmt->iterable) roots.push_back(stmt->iterable.get());
+                if (stmt->rangeEnd) roots.push_back(stmt->rangeEnd.get());
+                break;
+            case StmtKind::Guard:
+                if (stmt->guardCondition) roots.push_back(stmt->guardCondition.get());
+                break;
+            default:
+                break;
+        }
+        return roots;
+    };
+
+    const auto prepareTrace = [&](const Stmt* stmt) {
+        StatementTrace prepared;
+        prepared.roots = statementRoots(stmt);
+        std::set<const Expr*> reachableExpressions;
+        std::function<void(const Expr*)> collectExpressions = [&](const Expr* expr) {
+            if (!expr || !reachableExpressions.insert(expr).second) return;
+            if (expr->kind == ExprKind::BinaryOp && (expr->op == "&&" || expr->op == "||")) {
+                prepared.hasShortCircuit = true;
+            }
+            for (const Expr* child : expressionChildren(expr)) collectExpressions(child);
+        };
+        for (const Expr* root : prepared.roots) collectExpressions(root);
+
+        for (const auto& event : eventsFor(stmt)) {
+            if (event.kind == OwnershipTraceKind::ConditionalMove ||
+                event.kind == OwnershipTraceKind::ConditionalInitialize ||
+                event.kind == OwnershipTraceKind::LoopInitialize) {
+                continue;
+            }
+            const auto* sourceExpr = static_cast<const Expr*>(event.sourceExpression);
+            if (sourceExpr && reachableExpressions.count(sourceExpr)) {
+                prepared.expressionEvents[sourceExpr].push_back(event);
+            } else {
+                prepared.statementEvents.push_back(event);
+            }
+        }
+
+        const bool splitBorrowExpressions = prepared.hasShortCircuit ||
+            stmt->kind == StmtKind::If || stmt->kind == StmtKind::While ||
+            stmt->kind == StmtKind::Guard;
+        const auto borrowIt = borrowTrace.find(stmt);
+        if (borrowIt != borrowTrace.end()) {
+            for (const auto& event : borrowIt->second) {
+                if (event.conditionalOnMatch) {
+                    prepared.borrowConditionalEvents.push_back(event);
+                } else if (event.endReason == lanner::sema::BorrowEndReason::ScopeExit) {
+                    prepared.borrowScopeExitEvents.push_back(event);
+                } else if (event.loopIterationBegin) {
+                    prepared.borrowIterationBeginEvents.push_back(event);
+                } else if (event.sourceExpression && splitBorrowExpressions &&
+                           reachableExpressions.count(static_cast<const Expr*>(event.sourceExpression))) {
+                    prepared.borrowExpressionEvents[static_cast<const Expr*>(event.sourceExpression)].push_back(event);
+                } else {
+                    prepared.borrowStatementEvents.push_back(event);
+                }
+            }
+        }
+        return prepared;
+    };
+
+    const auto addBorrowEventsToNode = [&graph](NodeId node,
+            const std::vector<lanner::sema::BorrowCfgEvent>& events) {
+        auto& destination = graph.nodes[node].borrowEvents;
+        destination.insert(destination.end(), events.begin(), events.end());
+    };
+    const auto addNodeWithBorrow = [&](std::vector<lanner::sema::OwnershipEvent> events,
+            int line, const std::vector<lanner::sema::BorrowCfgEvent>& borrowEvents) -> NodeId {
+        const NodeId node = addNode(std::move(events), line);
+        addBorrowEventsToNode(node, borrowEvents);
+        return node;
+    };
+    const auto joinBorrowEventLists = [](const std::vector<lanner::sema::BorrowCfgEvent>& first,
+                                        const std::vector<lanner::sema::BorrowCfgEvent>& second) {
+        std::vector<lanner::sema::BorrowCfgEvent> result = first;
+        result.insert(result.end(), second.begin(), second.end());
+        return result;
+    };
+
+    std::function<NodeId(const Expr*, NodeId, const ExprEventMap&, const BorrowExprEventMap&)> buildExpr;
+    std::function<NodeId(const Stmt*, NodeId, NodeId, NodeId)> buildStmt;
+    std::function<NodeId(const std::vector<std::unique_ptr<Stmt>>&, NodeId, NodeId, NodeId)> buildSequence;
+
+    buildExpr = [&](const Expr* expr, NodeId next, const ExprEventMap& expressionEvents,
+                    const BorrowExprEventMap& borrowExpressionEvents) -> NodeId {
+        if (!expr) return next;
+        std::vector<lanner::sema::OwnershipEvent> ownEvents;
+        if (const auto it = expressionEvents.find(expr); it != expressionEvents.end()) ownEvents = it->second;
+        const NodeId after = addNode(std::move(ownEvents), expr->line);
+        if (const auto it = borrowExpressionEvents.find(expr); it != borrowExpressionEvents.end()) {
+            addBorrowEventsToNode(after, it->second);
+        }
+        addEdge(after, next);
+
+        if (expr->kind == ExprKind::BinaryOp && (expr->op == "&&" || expr->op == "||") &&
+            expr->left && expr->right) {
+            const bool literalLeft = expr->left->kind == ExprKind::BoolLit;
+            const bool leftValue = literalLeft && expr->left->strValue == "true";
+            const bool rhsAlways = literalLeft &&
+                ((expr->op == "&&" && leftValue) || (expr->op == "||" && !leftValue));
+            const bool rhsNever = literalLeft && !rhsAlways;
+            if (rhsNever) return buildExpr(expr->left.get(), after, expressionEvents, borrowExpressionEvents);
+            const NodeId rightEntry = buildExpr(expr->right.get(), after, expressionEvents, borrowExpressionEvents);
+            if (rhsAlways) return buildExpr(expr->left.get(), rightEntry, expressionEvents, borrowExpressionEvents);
+            const NodeId branch = addNode({}, expr->line);
+            addEdge(branch, rightEntry);
+            addEdge(branch, after); // short-circuit edge skips the RHS
+            return buildExpr(expr->left.get(), branch, expressionEvents, borrowExpressionEvents);
+        }
+
+        NodeId entry = after;
+        const auto children = expressionChildren(expr);
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            entry = buildExpr(*it, entry, expressionEvents, borrowExpressionEvents);
+        }
+        return entry;
+    };
+
+    const auto buildExpressionRoots = [&](const StatementTrace& trace, NodeId next) {
+        NodeId entry = next;
+        for (auto it = trace.roots.rbegin(); it != trace.roots.rend(); ++it) {
+            entry = buildExpr(*it, entry, trace.expressionEvents,
+                              trace.borrowExpressionEvents);
+        }
+        return entry;
+    };
+
+    buildSequence = [&](const std::vector<std::unique_ptr<Stmt>>& body, NodeId next,
+                        NodeId breakTarget, NodeId continueTarget) -> NodeId {
+        NodeId entry = next;
+        for (auto it = body.rbegin(); it != body.rend(); ++it) {
+            entry = buildStmt(it->get(), entry, breakTarget, continueTarget);
+        }
+        return entry;
+    };
+
+    buildStmt = [&](const Stmt* stmt, NodeId next, NodeId breakTarget,
+                    NodeId continueTarget) -> NodeId {
+        if (!stmt) return next;
+        const bool isDirectTrapStatement = stmt->kind == StmtKind::ExprStmt && stmt->expr &&
+            stmt->expr->kind == ExprKind::Call && stmt->expr->callee &&
+            stmt->expr->callee->kind == ExprKind::Identifier &&
+            stmt->expr->callee->strValue == "trap";
+        if (isDirectTrapStatement) {
+            // The LLVM lowering emits `call @llvm.trap` followed by `unreachable`.
+            // Do not connect this node to `next`: doing so would merge the
+            // ownership state of a terminated path into later statements.
+            const NodeId terminal = addNode(ordinaryEvents(eventsFor(stmt)), stmt->line);
+            addBorrowEventsToNode(terminal, prepareTrace(stmt).borrowStatementEvents);
+            return terminal;
+        }
+        const auto trace = eventsFor(stmt);
+        const auto regular = ordinaryEvents(trace);
+        const auto prepared = prepareTrace(stmt);
+        const auto conditional = conditionalEvents(trace);
+
+        switch (stmt->kind) {
+            case StmtKind::Return: {
+                if (prepared.hasShortCircuit) {
+                    const NodeId terminal = addNodeWithBorrow(prepared.statementEvents, stmt->line,
+                                                               prepared.borrowStatementEvents);
+                    return buildExpressionRoots(prepared, terminal);
+                }
+                // Return has no successor: transfer effects are checked, but its
+                // state never joins a later statement's fallthrough state.
+                return addNodeWithBorrow(regular, stmt->line, prepared.borrowStatementEvents);
+            }
+            case StmtKind::Break: {
+                const NodeId node = addNodeWithBorrow(regular, stmt->line, prepared.borrowStatementEvents);
+                addEdge(node, breakTarget);
+                return node;
+            }
+            case StmtKind::Continue: {
+                const NodeId node = addNodeWithBorrow(regular, stmt->line, prepared.borrowStatementEvents);
+                addEdge(node, continueTarget);
+                return node;
+            }
+            case StmtKind::If: {
+                const auto postEvents = joinBorrowEventLists(prepared.borrowScopeExitEvents,
+                                                              prepared.borrowStatementEvents);
+                const NodeId afterIf = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(afterIf, next);
+                // Exiting the branch scope through break/continue must release
+                // its loans just like ordinary fallthrough. Routing those exits
+                // straight to the enclosing loop skipped this scope's End events,
+                // leaving a stale loan active at the loop exit/backedge.
+                const NodeId breakCleanup = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(breakCleanup, breakTarget);
+                const NodeId continueCleanup = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(continueCleanup, continueTarget);
+                const NodeId thenEntry = buildSequence(stmt->body, afterIf,
+                                                       breakCleanup, continueCleanup);
+                const NodeId elseEntry = stmt->elseBody.empty()
+                    ? afterIf : buildSequence(stmt->elseBody, afterIf,
+                                              breakCleanup, continueCleanup);
+                if (prepared.hasShortCircuit && stmt->expr) {
+                    const NodeId branch = addNode(prepared.statementEvents, stmt->line);
+                    addEdge(branch, thenEntry);
+                    addEdge(branch, elseEntry);
+                    return buildExpr(stmt->expr.get(), branch, prepared.expressionEvents,
+                                     prepared.borrowExpressionEvents);
+                }
+                const NodeId test = addNode(regular, stmt->line);
+                addEdge(test, thenEntry);
+                addEdge(test, elseEntry);
+                static const ExprEventMap noOwnershipExprEvents{};
+                if (stmt->expr && !prepared.borrowExpressionEvents.empty()) {
+                    return buildExpr(stmt->expr.get(), test, noOwnershipExprEvents,
+                                     prepared.borrowExpressionEvents);
+                }
+                return test;
+            }
+            case StmtKind::While: {
+                const NodeId afterLoop = addNodeWithBorrow({}, stmt->line,
+                                                            prepared.borrowStatementEvents);
+                addEdge(afterLoop, next);
+                // While-condition ownership events execute on every trip through the
+                // header, including backedges. Split expression events out of the header
+                // whenever the condition has short-circuiting, ownership effects, or
+                // borrow accesses; otherwise Read/Move events in a consuming condition
+                // were omitted from the CFG and a later iteration could reuse a moved owner.
+                const bool lowerConditionEvents = stmt->expr &&
+                    (prepared.hasShortCircuit || !prepared.expressionEvents.empty() ||
+                     !prepared.borrowExpressionEvents.empty());
+                const NodeId header = addNode(lowerConditionEvents ? prepared.statementEvents : regular,
+                                              stmt->line);
+                // `header` is the post-condition decision node. When expression events
+                // are split into their own nodes, backedges must target the expression
+                // entry, not this decision node, or ownership effects in the condition
+                // would be executed only on the first iteration.
+                const NodeId conditionEntry = lowerConditionEvents
+                    ? buildExpr(stmt->expr.get(), header, prepared.expressionEvents,
+                                prepared.borrowExpressionEvents)
+                    : header;
+                const auto cleanupEvents = prepared.borrowScopeExitEvents;
+                const NodeId bodyFallthrough = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyFallthrough, conditionEntry);
+                const NodeId bodyContinue = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyContinue, conditionEntry);
+                const NodeId bodyBreak = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyBreak, afterLoop);
+                const NodeId bodyEntry = buildSequence(stmt->body, bodyFallthrough, bodyBreak, bodyContinue);
+                addEdge(header, bodyEntry);
+                addEdge(header, afterLoop); // condition false
+                return conditionEntry;
+            }
+            case StmtKind::For: {
+                const NodeId afterLoop = addNodeWithBorrow({}, stmt->line,
+                                                            prepared.borrowStatementEvents);
+                addEdge(afterLoop, next);
+                const NodeId header = addNode({}, stmt->line);
+                const auto cleanupEvents = prepared.borrowScopeExitEvents;
+                const NodeId bodyFallthrough = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyFallthrough, header);
+                const NodeId bodyContinue = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyContinue, header);
+                const NodeId bodyBreak = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyBreak, afterLoop);
+                const NodeId bodyEntry = buildSequence(stmt->body, bodyFallthrough, bodyBreak, bodyContinue);
+                const NodeId initNode = addNode(loopInitializers(trace), stmt->line);
+                addBorrowEventsToNode(initNode, prepared.borrowIterationBeginEvents);
+                addEdge(initNode, bodyEntry);
+                addEdge(header, initNode);
+                addEdge(header, afterLoop); // zero iterations / loop exhaustion
+                const NodeId preheader = addNode(prepared.hasShortCircuit ? prepared.statementEvents : regular,
+                                                 stmt->line);
+                addEdge(preheader, header);
+                if (prepared.hasShortCircuit) return buildExpressionRoots(prepared, preheader);
+                return preheader;
+            }
+            case StmtKind::Guard: {
+                const NodeId afterGuard = addNodeWithBorrow({}, stmt->line,
+                                                             prepared.borrowStatementEvents);
+                addEdge(afterGuard, next);
+                const auto cleanupEvents = prepared.borrowScopeExitEvents;
+                const NodeId bodyNormalCleanup = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyNormalCleanup, afterGuard);
+                const NodeId bodyBreakCleanup = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyBreakCleanup, breakTarget);
+                const NodeId bodyContinueCleanup = addNodeWithBorrow({}, stmt->line, cleanupEvents);
+                addEdge(bodyContinueCleanup, continueTarget);
+                const NodeId matched = addNode(conditional, stmt->line);
+                addBorrowEventsToNode(matched, prepared.borrowConditionalEvents);
+                const NodeId bodyEntry = buildStmt(stmt->guardBody.get(), bodyNormalCleanup,
+                                                   bodyBreakCleanup, bodyContinueCleanup);
+                addEdge(matched, bodyEntry);
+                const NodeId test = addNode(prepared.hasShortCircuit ? prepared.statementEvents : regular,
+                                            stmt->line);
+                addEdge(test, matched); // tag/condition matched, body is entered
+                addEdge(test, afterGuard); // mismatch bypass preserves the source
+                static const ExprEventMap noOwnershipExprEvents{};
+                if (stmt->guardCondition && !prepared.borrowExpressionEvents.empty()) {
+                    return buildExpr(stmt->guardCondition.get(), test,
+                        prepared.hasShortCircuit ? prepared.expressionEvents : noOwnershipExprEvents,
+                        prepared.borrowExpressionEvents);
+                }
+                if (prepared.hasShortCircuit && stmt->guardCondition) {
+                    return buildExpr(stmt->guardCondition.get(), test, prepared.expressionEvents,
+                                     prepared.borrowExpressionEvents);
+                }
+                return test;
+            }
+            case StmtKind::UnsafeBlock: {
+                const auto postEvents = joinBorrowEventLists(prepared.borrowScopeExitEvents,
+                                                              prepared.borrowStatementEvents);
+                const NodeId afterBlock = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(afterBlock, next);
+                // A lexical unsafe block still has a lexical lifetime. Explicit
+                // loop exits must pass through its cleanup node instead of
+                // bypassing End events for borrows created in the block.
+                const NodeId breakCleanup = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(breakCleanup, breakTarget);
+                const NodeId continueCleanup = addNodeWithBorrow({}, stmt->line, postEvents);
+                addEdge(continueCleanup, continueTarget);
+                const NodeId bodyEntry = buildSequence(stmt->body, afterBlock,
+                                                       breakCleanup, continueCleanup);
+                const NodeId prefix = addNode(regular, stmt->line);
+                addEdge(prefix, bodyEntry);
+                return prefix;
+            }
+            default: {
+                if (prepared.hasShortCircuit) {
+                    const NodeId statementNode = addNodeWithBorrow(prepared.statementEvents, stmt->line,
+                                                                    prepared.borrowStatementEvents);
+                    addEdge(statementNode, next);
+                    return buildExpressionRoots(prepared, statementNode);
+                }
+                const NodeId node = addNodeWithBorrow(regular, stmt->line,
+                                                       prepared.borrowStatementEvents);
+                addEdge(node, next);
+                return node;
+            }
+        }
+    };
+
+    const NodeId exit = addNode({}, 0);
+    const NodeId bodyEntry = buildSequence(fn.body, exit, noNode, noNode);
+    const NodeId root = addNode({}, fn.line);
+    addEdge(root, bodyEntry);
+    graph.entry = root;
+
+    const auto solved = lanner::sema::solveOwnershipCfg(graph, initialState.bindings);
+    if (solved.violation) {
+        const auto& violation = *solved.violation;
+        const char* action = violation.event.kind == OwnershipTraceKind::Move ? "move" : "use";
+        const std::string state = violation.missingState
+            ? "not initialized on every reachable path"
+            : (violation.observed == lanner::memory::OwnershipState::Moved
+                ? "already moved" : "maybe moved on some path");
+        const std::string displayPlace = violation.event.placePath.empty()
+            ? violation.event.bindingName
+            : violation.event.bindingName + "." + violation.event.placePath;
+        throw std::runtime_error("'" + displayPlace + "' is " + state + " before line " +
+            std::to_string(violation.event.line) + ", so it can't be used here");
+    }
+    if (!solved.converged) {
+        throw std::runtime_error("internal error: ownership CFG dataflow did not converge for function '" +
+                                 fn.name + "'");
+    }
+
+    const auto borrowSolved = lanner::sema::solveBorrowCfg(graph);
+    if (borrowSolved.violation) {
+        const auto& violation = *borrowSolved.violation;
+        const char* operation = violation.event.kind == lanner::sema::BorrowCfgEventKind::Begin
+            ? "begin a borrow" : violation.event.kind == lanner::sema::BorrowCfgEventKind::Move
+                ? "move" : violation.event.kind == lanner::sema::BorrowCfgEventKind::ExclusiveAccess
+                    ? "mutate" : "read";
+        throw std::runtime_error(std::string("borrow CFG rejects ") + operation + " of '" +
+            (violation.event.place.empty() ? violation.event.ownerName : violation.event.place) +
+            "' because it conflicts with an active " +
+            (violation.conflictingBorrow.mode == lanner::memory::BorrowMode::Exclusive
+                ? "exclusive" : "shared") + " borrow of '" +
+            violation.conflictingBorrow.place + "' at line " +
+            std::to_string(violation.event.line));
+    }
+    if (!borrowSolved.converged) {
+        throw std::runtime_error("internal error: borrow CFG dataflow did not converge for function '" +
+                                 fn.name + "'");
+    }
+}
+
+TypeChecker::FlowOutcomes TypeChecker::checkBlockFlow(
+    const std::vector<std::unique_ptr<Stmt>>& body) {
+    FlowOutcomes accumulated;
+    bool active = true;
+
+    for (const auto& statement : body) {
+        if (!active) {
+            throw std::runtime_error("Unreachable statement at line " +
+                                     std::to_string(statement->line));
+        }
+
+        ++currentStmtSerial;
+        FlowOutcomes statementFlow = checkStmtFlow(statement.get());
+        // Attribute last-use End events to the statement whose successful
+        // evaluation ends the loan, even though the structured checker has
+        // restored its outer statement-trace context by this point.
+        const Stmt* previousBorrowTraceStmt = currentBorrowTraceStmt;
+        currentBorrowTraceStmt = statement.get();
+        releaseBorrowsAtLastUse();
+        currentBorrowTraceStmt = previousBorrowTraceStmt;
+
+        FlowOutcomes terminalFlows;
+        terminalFlows.returns = statementFlow.returns;
+        terminalFlows.breaks = statementFlow.breaks;
+        terminalFlows.continues = statementFlow.continues;
+        mergeFlowOutcomes(accumulated, terminalFlows);
+
+        active = statementFlow.fallsThrough;
+        if (active && statementFlow.fallthrough) {
+            restoreOwnership(*statementFlow.fallthrough);
+        }
+    }
+
+    accumulated.fallsThrough = active;
+    if (active) accumulated.fallthrough = snapshotOwnership();
+
+    const auto restoreRepresentative = [&]() {
+        if (accumulated.fallsThrough && accumulated.fallthrough) restoreOwnership(*accumulated.fallthrough);
+        else if (accumulated.returns) restoreOwnership(*accumulated.returns);
+        else if (accumulated.breaks) restoreOwnership(*accumulated.breaks);
+        else if (accumulated.continues) restoreOwnership(*accumulated.continues);
+    };
+    restoreRepresentative();
+    return accumulated;
 }
 
 bool TypeChecker::checkBlock(const std::vector<std::unique_ptr<Stmt>>& body) {
-    bool term = false;
-    for (const auto& s : body) {
-        if (term) {
-            throw std::runtime_error("Unreachable statement at line " + std::to_string(s->line));
-        }
-        ++currentStmtSerial;
-        checkStmt(s.get());
-        releaseBorrowsAtLastUse();
-        term = alwaysTerminates(s.get());
+    const FlowOutcomes outcomes = checkBlockFlow(body);
+    if (outcomes.fallsThrough) {
+        if (outcomes.fallthrough) restoreOwnership(*outcomes.fallthrough);
+        return false;
     }
-    return term;
+    if (outcomes.returns) restoreOwnership(*outcomes.returns);
+    else if (outcomes.breaks) restoreOwnership(*outcomes.breaks);
+    else if (outcomes.continues) restoreOwnership(*outcomes.continues);
+    return true;
 }
 
 std::unique_ptr<TypeNode> TypeChecker::inferExprType(const Expr* expr) {
     if (!expr) throw std::runtime_error("Type error: null expression");
-    if (expr->checkedType) return cloneType(expr->checkedType.get());
+    if (expr->checkedType) {
+        // Cached types do not cache ownership facts: branch/loop joins may have
+        // changed the state since this AST node was first typed.
+        validateOwnershipRead(expr);
+        return cloneType(expr->checkedType.get());
+    }
     return checkExpr(expr, nullptr);
 }
 
@@ -731,6 +1819,13 @@ void TypeChecker::checkFunction(FunctionDecl& fn) {
     unsafeDepth = fn.isUnsafe ? 1 : 0;
     currentStmtSerial = 0;
     lastUseByName.clear();
+    ownershipTrace.clear();
+    borrowTrace.clear();
+    immediateOwnershipPlaces.clear();
+    ownershipProjectionBaseDepth = 0;
+    currentOwnershipTraceStmt = nullptr;
+    currentBorrowTraceStmt = nullptr;
+    OwnershipSnapshot initialOwnershipState;
     std::size_t useSerial = 0;
     collectBlockUses(fn.body, useSerial);
 
@@ -744,7 +1839,11 @@ void TypeChecker::checkFunction(FunctionDecl& fn) {
             s.type->origin = lanner::memory::StorageOrigin{
                 lanner::memory::StorageOriginKind::Parameter, p.name};
             symbols.declare(p.name, s);
+            if (auto* inserted = symbols.currentScope()->resolveLocal(p.name)) {
+                trackOwnershipBinding(inserted);
+            }
         }
+        initialOwnershipState = snapshotOwnership();
 
         const bool term = checkBlock(fn.body);
         if (!term && !isVoid(currentReturnType.get())) {
@@ -752,6 +1851,7 @@ void TypeChecker::checkFunction(FunctionDecl& fn) {
                                      typeToString(currentReturnType.get()));
         }
 
+        verifyFunctionOwnershipCfg(fn, initialOwnershipState);
         popCheckedScope();
         currentReturnType = std::move(savedReturn);
         currentFunctionName = std::move(savedFunctionName);
@@ -803,6 +1903,33 @@ std::string borrowRoot(const Expr* expr) {
     return {};
 }
 
+std::optional<std::string> namedOwnershipPath(const Symbol* symbol, const Expr* expr) {
+    if (!symbol || !symbol->type || !expr || symbol->bindingId == 0 ||
+        symbol->type->isReference || symbol->type->name == "View" ||
+        symbol->type->name == "EditView") {
+        return std::nullopt;
+    }
+    const std::string place = borrowPlace(expr);
+    if (place == symbol->name) return std::string{};
+    const std::string rootPrefix = symbol->name + ".";
+    if (place.compare(0, rootPrefix.size(), rootPrefix) != 0 ||
+        place.find('[') != std::string::npos || place.find(':') != std::string::npos) {
+        return std::nullopt;
+    }
+    return place.substr(rootPrefix.size());
+}
+
+class ProjectionBaseGuard {
+public:
+    explicit ProjectionBaseGuard(int& depth) : depth_(depth) { ++depth_; }
+    ProjectionBaseGuard(const ProjectionBaseGuard&) = delete;
+    ProjectionBaseGuard& operator=(const ProjectionBaseGuard&) = delete;
+    ~ProjectionBaseGuard() { --depth_; }
+
+private:
+    int& depth_;
+};
+
 std::string borrowPlace(const Expr* expr) {
     if (!expr) return {};
     if (expr->kind == ExprKind::Identifier) return expr->strValue;
@@ -812,9 +1939,11 @@ std::string borrowPlace(const Expr* expr) {
     }
     if (expr->kind == ExprKind::Index) {
         auto base = borrowPlace(expr->target.get());
-        // Dynamic indices are conservatively treated as the entire indexed
-        // projection. Constant-index disjointness is deliberately deferred
-        // until a future place/range analysis pass.
+        // A literal index names one element, so distinct literals are disjoint. Dynamic indices are
+        // conservatively the entire indexed projection.
+        if (expr->args.size() == 1 && expr->args[0] && expr->args[0]->kind == ExprKind::IntLit) {
+            return base + "[#" + expr->args[0]->strValue + "]";
+        }
         return base.empty() ? "[]" : base + "[]";
     }
     if (expr->kind == ExprKind::Slice) {
@@ -837,7 +1966,8 @@ lanner::memory::StorageOrigin TypeChecker::inferOrigin(const Symbol* owner, cons
 }
 
 std::optional<lanner::memory::BorrowRecord> TypeChecker::registerBorrow(
-    Symbol* owner, const TypeNode* borrowedType, const std::string& ownerName, const std::string& place) const {
+    Symbol* owner, const TypeNode* borrowedType, const std::string& ownerName,
+    const std::string& place, std::uint64_t borrowerTokenId) {
     if (!owner || ownerName.empty()) return std::nullopt;
     const bool exclusive = borrowedType &&
         (borrowedType->isMutable || borrowedType->name == "EditView");
@@ -852,6 +1982,8 @@ std::optional<lanner::memory::BorrowRecord> TypeChecker::registerBorrow(
     record.ownerBinding = ownerName;
     record.place = place.empty() ? ownerName : place;
     record.ownerId = owner->bindingId;
+    record.borrowerTokenId = borrowerTokenId;
+    record.holderBindingId = borrowerTokenId;
     if (!lanner::memory::mayBeginBorrow(owner->memory, record.mode, record.place)) {
         if (exclusive) {
             throw std::runtime_error("cannot create a mutable borrow of '" + ownerName + "' while it is already borrowed");
@@ -859,33 +1991,168 @@ std::optional<lanner::memory::BorrowRecord> TypeChecker::registerBorrow(
         throw std::runtime_error("cannot create a shared borrow of '" + ownerName + "' while it has a mutable borrow");
     }
     lanner::memory::beginBorrow(owner->memory, record);
+    lanner::sema::BorrowCfgEvent event;
+    event.kind = lanner::sema::BorrowCfgEventKind::Begin;
+    event.record = record;
+    event.ownerBindingId = record.ownerId;
+    event.ownerName = record.ownerBinding;
+    event.place = record.place;
+    event.line = owner->declaredLine;
+    if (currentBorrowTraceStmt) {
+        event.line = currentBorrowTraceStmt->line;
+        if (currentBorrowTraceStmt->kind == StmtKind::Guard &&
+            !currentBorrowTraceStmt->takesPayload &&
+            currentBorrowTraceStmt->guardCondition &&
+            currentBorrowTraceStmt->guardCondition->kind == ExprKind::IsMatch) {
+            event.conditionalOnMatch = true;
+        }
+        if (currentBorrowTraceStmt->kind == StmtKind::For) {
+            event.loopIterationBegin = true;
+        }
+    }
+    recordBorrowEvent(std::move(event));
     return record;
 }
 
-void TypeChecker::releaseBorrow(Symbol* borrower) {
-    if (!borrower || !borrower->memory.borrow) return;
-    const auto record = *borrower->memory.borrow;
-    Symbol* owner = record.ownerId != 0 ? symbols.resolveBinding(record.ownerId)
-                                        : symbols.resolve(record.ownerBinding);
-    if (owner) lanner::memory::endBorrow(owner->memory, record);
+void TypeChecker::registerAggregateBorrowOrigins(Symbol* borrower, const TypeNode* aggregateType) {
+    if (!borrower || !aggregateType || isView(aggregateType) || aggregateType->isReference) return;
+
+    // A named aggregate can own one or more Views in its payload. TypeNode already
+    // carries the storage origins; turn those facts into actual held borrow tokens
+    // so mutators on the backing owners see the loans for the aggregate's lifetime.
+    // One token per owner is enough for write exclusion at this level, and keeps a
+    // field rebinding/reinitialization from accidentally multiplying identical loans.
+    std::map<std::string, bool> originModes;
+    if (aggregateType->nestedOriginsProjectionComplete) {
+        for (const auto& projection : aggregateType->nestedOriginProjections) {
+            if (!projection.origin.valid() || projection.origin.binding.empty()) continue;
+            auto& exclusive = originModes[projection.origin.binding];
+            exclusive = exclusive || projection.exclusive;
+        }
+    } else {
+        // Opaque payload provenance no longer identifies the source field's mode.
+        // Be conservative rather than silently weakening an embedded EditView.
+        for (const auto& origin : aggregateType->nestedOrigins) {
+            if (!origin.valid() || origin.binding.empty()) continue;
+            originModes[origin.binding] = true;
+        }
+    }
+
+    for (const auto& [ownerName, exclusive] : originModes) {
+        const auto origin = std::find_if(aggregateType->nestedOrigins.begin(), aggregateType->nestedOrigins.end(),
+            [&](const auto& item) { return item.binding == ownerName; });
+        if (origin == aggregateType->nestedOrigins.end() ||
+            origin->kind != lanner::memory::StorageOriginKind::Local) continue;
+        Symbol* owner = symbols.resolve(ownerName);
+        if (!owner || owner == borrower) continue;
+
+        TypeNode borrowType;
+        borrowType.name = exclusive ? "EditView" : "View";
+        const auto record = registerBorrow(owner, &borrowType, ownerName, ownerName, borrower->bindingId);
+        if (!record) continue;
+        if (!borrower->memory.borrow) borrower->memory.borrow = *record;
+        else borrower->memory.alternateBorrows.push_back(*record);
+    }
+}
+
+void TypeChecker::releaseBorrow(Symbol* borrower, lanner::sema::BorrowEndReason reason) {
+    if (!borrower || (!borrower->memory.borrow && borrower->memory.alternateBorrows.empty())) return;
+    std::vector<lanner::memory::BorrowRecord> records;
+    if (borrower->memory.borrow) records.push_back(*borrower->memory.borrow);
+    records.insert(records.end(), borrower->memory.alternateBorrows.begin(),
+                   borrower->memory.alternateBorrows.end());
+    for (auto record : records) {
+        if (record.holderBindingId == 0) record.holderBindingId = borrower->bindingId;
+        lanner::sema::BorrowCfgEvent event;
+        event.kind = lanner::sema::BorrowCfgEventKind::End;
+        event.record = record;
+        event.ownerBindingId = record.ownerId;
+        event.ownerName = record.ownerBinding;
+        event.place = record.place;
+        event.line = borrower->declaredLine;
+        event.endReason = reason;
+        if (currentBorrowTraceStmt) event.line = currentBorrowTraceStmt->line;
+        recordBorrowEvent(std::move(event));
+        Symbol* owner = record.ownerId != 0 ? symbols.resolveBinding(record.ownerId)
+                                            : symbols.resolve(record.ownerBinding);
+        if (owner) lanner::memory::endBorrow(owner->memory, record);
+    }
     borrower->memory.borrow.reset();
+    borrower->memory.alternateBorrows.clear();
 }
 
 void TypeChecker::releaseBorrowsAtLastUse() {
     auto* scope = symbols.currentScope();
     if (!scope) return;
-    std::vector<std::string> toRelease;
+
+    struct HeldLoan {
+        lanner::memory::BorrowRecord record;
+        std::uint64_t holderBindingId = 0;
+    };
+    const auto effectiveHolder = [](const lanner::memory::BorrowRecord& record) {
+        return record.holderBindingId != 0 ? record.holderBindingId : record.borrowerTokenId;
+    };
+    const auto sameLoanAtHolder = [&](const HeldLoan& a, const HeldLoan& b) {
+        const auto& x = a.record;
+        const auto& y = b.record;
+        return x.mode == y.mode && x.origin.kind == y.origin.kind &&
+               x.origin.binding == y.origin.binding && x.ownerBinding == y.ownerBinding &&
+               x.place == y.place && x.ownerId == y.ownerId &&
+               x.borrowerTokenId == y.borrowerTokenId &&
+               a.holderBindingId == b.holderBindingId;
+    };
+
+    std::vector<Symbol*> toRelease;
     for (const auto& [name, sym] : scope->entries()) {
-        if (!sym.memory.borrow) continue;
         const auto it = lastUseByName.find(name);
-        // A newly-created borrow with no later identifier use expires at the end
-        // of its defining statement. This is the empty-use case of last-use analysis.
-        if (it == lastUseByName.end() || it->second <= currentStmtSerial) {
-            toRelease.push_back(name);
+        if (it != lastUseByName.end() && it->second > currentStmtSerial) continue;
+
+        // A binding may hold a loan only on one branch, or may have received
+        // it by a move. The structured checker can therefore have forgotten a
+        // token that is still active in the CFG. Reconstruct every token that
+        // could have been held by this binding; holder-specific Ends are safe
+        // on paths where that token was transferred elsewhere.
+        std::vector<HeldLoan> historical;
+        for (const auto& [traceStmt, events] : borrowTrace) {
+            (void)traceStmt;
+            for (const auto& event : events) {
+                if (event.kind == lanner::sema::BorrowCfgEventKind::Begin) {
+                    const auto holder = effectiveHolder(event.record);
+                    if (holder == sym.bindingId) {
+                        HeldLoan item{event.record, holder};
+                        item.record.holderBindingId = holder;
+                        if (std::none_of(historical.begin(), historical.end(), [&](const auto& prior) {
+                                return sameLoanAtHolder(prior, item);
+                            })) historical.push_back(std::move(item));
+                    }
+                } else if (event.kind == lanner::sema::BorrowCfgEventKind::Transfer &&
+                           event.transferToBindingId == sym.bindingId) {
+                    HeldLoan item{event.record, event.transferToBindingId};
+                    item.record.holderBindingId = item.holderBindingId;
+                    if (std::none_of(historical.begin(), historical.end(), [&](const auto& prior) {
+                            return sameLoanAtHolder(prior, item);
+                        })) historical.push_back(std::move(item));
+                }
+            }
+        }
+        if (sym.memory.borrow || !sym.memory.alternateBorrows.empty() || !historical.empty()) {
+            toRelease.push_back(scope->resolveLocal(name));
+        }
+        for (const auto& item : historical) {
+            lanner::sema::BorrowCfgEvent event;
+            event.kind = lanner::sema::BorrowCfgEventKind::End;
+            event.record = item.record;
+            event.record.holderBindingId = item.holderBindingId;
+            event.ownerBindingId = item.record.ownerId;
+            event.ownerName = item.record.ownerBinding;
+            event.place = item.record.place;
+            event.line = currentBorrowTraceStmt ? currentBorrowTraceStmt->line : sym.declaredLine;
+            event.endReason = lanner::sema::BorrowEndReason::LastUse;
+            recordBorrowEvent(std::move(event));
         }
     }
-    for (const auto& name : toRelease) {
-        if (auto* borrower = scope->resolveLocal(name)) releaseBorrow(borrower);
+    for (auto* borrower : toRelease) {
+        if (borrower) releaseBorrow(borrower, lanner::sema::BorrowEndReason::LastUse);
     }
 }
 
@@ -913,6 +2180,11 @@ void TypeChecker::collectStmtUses(const Stmt* stmt, std::size_t& serial) {
           stmt->expr && stmt->expr->kind == ExprKind::Identifier)) {
         collectExprUses(stmt->expr.get(), serial);
     }
+    if (stmt->kind == StmtKind::Assign && !stmt->declaredType && !stmt->assignTarget.empty()) {
+        // A plain assignment to an existing name is a use of that name when it writes through a `&mut`
+        // holder (`m = 2`): the holder's borrow must stay live up to the write. Declarations stay definitions.
+        lastUseByName[stmt->assignTarget] = serial;
+    }
     collectExprUses(stmt->assignValue.get(), serial);
     collectExprUses(stmt->iterable.get(), serial);
     collectExprUses(stmt->rangeEnd.get(), serial);
@@ -930,15 +2202,117 @@ void TypeChecker::collectBlockUses(const std::vector<std::unique_ptr<Stmt>>& bod
 
 
 
+TypeChecker::OwnershipSnapshot TypeChecker::snapshotOwnership() {
+    OwnershipSnapshot snapshot;
+    std::set<std::uint64_t> visibleBindings;
+    for (const Scope* scope = symbols.currentScope(); scope; scope = scope->parent()) {
+        for (const auto& entry : scope->entries()) {
+            const auto& sym = entry.second;
+            if (sym.bindingId != 0) {
+                visibleBindings.insert(sym.bindingId);
+                snapshot.bindings[sym.bindingId] = sym.memory.ownership;
+            }
+        }
+    }
+    // Discard place facts for bindings that left scope, then mirror each
+    // currently visible Symbol's direct root state into the shared map.
+    for (auto it = immediateOwnershipPlaces.begin(); it != immediateOwnershipPlaces.end();) {
+        if (visibleBindings.find(it->first.bindingId) == visibleBindings.end()) {
+            it = immediateOwnershipPlaces.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    snapshot.places = immediateOwnershipPlaces;
+    for (const auto& [bindingId, state] : snapshot.bindings) {
+        snapshot.places[lanner::sema::OwnershipPlaceKey{bindingId, {}}] = state;
+    }
+    immediateOwnershipPlaces = snapshot.places;
+    return snapshot;
+}
+
+void TypeChecker::restoreOwnership(const OwnershipSnapshot& snapshot) {
+    for (const auto& [bindingId, state] : snapshot.bindings) {
+        if (auto* sym = symbols.resolveBinding(bindingId)) sym->memory.ownership = state;
+    }
+    immediateOwnershipPlaces = snapshot.places;
+    for (const auto& [bindingId, state] : snapshot.bindings) {
+        immediateOwnershipPlaces[lanner::sema::OwnershipPlaceKey{bindingId, {}}] = state;
+    }
+}
+
 void TypeChecker::popCheckedScope() {
     auto* scope = symbols.currentScope();
     if (scope) {
+        struct ScopedLoan {
+            lanner::memory::BorrowRecord record;
+            std::uint64_t holderBindingId = 0;
+        };
+        const auto effectiveHolder = [](const lanner::memory::BorrowRecord& record) {
+            return record.holderBindingId != 0 ? record.holderBindingId : record.borrowerTokenId;
+        };
+        const auto sameLoanAtHolder = [](const ScopedLoan& a, const ScopedLoan& b) {
+            const auto& x = a.record;
+            const auto& y = b.record;
+            return x.mode == y.mode && x.origin.kind == y.origin.kind &&
+                   x.origin.binding == y.origin.binding && x.ownerBinding == y.ownerBinding &&
+                   x.place == y.place && x.ownerId == y.ownerId &&
+                   x.borrowerTokenId == y.borrowerTokenId &&
+                   a.holderBindingId == b.holderBindingId;
+        };
+
+        std::set<std::uint64_t> scopedBindingIds;
+        for (const auto& [name, symbol] : scope->entries()) {
+            (void)name;
+            if (symbol.bindingId != 0) scopedBindingIds.insert(symbol.bindingId);
+        }
+
+        std::vector<ScopedLoan> historicalLocalLoans;
+        const auto addHistorical = [&](lanner::memory::BorrowRecord record, std::uint64_t holder) {
+            if (holder == 0 || !scopedBindingIds.count(holder)) return;
+            record.holderBindingId = holder;
+            ScopedLoan item{std::move(record), holder};
+            if (std::none_of(historicalLocalLoans.begin(), historicalLocalLoans.end(),
+                             [&](const auto& prior) { return sameLoanAtHolder(prior, item); })) {
+                historicalLocalLoans.push_back(std::move(item));
+            }
+        };
+        for (const auto& [traceStmt, events] : borrowTrace) {
+            (void)traceStmt;
+            for (const auto& event : events) {
+                if (event.kind == lanner::sema::BorrowCfgEventKind::Begin) {
+                    addHistorical(event.record, effectiveHolder(event.record));
+                } else if (event.kind == lanner::sema::BorrowCfgEventKind::Transfer) {
+                    addHistorical(event.record, event.transferToBindingId);
+                }
+            }
+        }
+
+        // Emit one lexical End for every token that could have been owned by a
+        // binding in this scope. The End names its expected holder: after a move
+        // to an outer binding it is a no-op on that path, while still cleaning
+        // paths on which the original local retained the token.
+        for (const auto& loan : historicalLocalLoans) {
+            lanner::sema::BorrowCfgEvent event;
+            event.kind = lanner::sema::BorrowCfgEventKind::End;
+            event.record = loan.record;
+            event.record.holderBindingId = loan.holderBindingId;
+            event.ownerBindingId = loan.record.ownerId;
+            event.ownerName = loan.record.ownerBinding;
+            event.place = loan.record.place;
+            event.line = currentBorrowTraceStmt ? currentBorrowTraceStmt->line : 0;
+            event.endReason = lanner::sema::BorrowEndReason::ScopeExit;
+            recordBorrowEvent(std::move(event));
+        }
+
         std::vector<std::string> toRelease;
         for (const auto& [name, sym] : scope->entries()) {
-            if (!!sym.memory.borrow) toRelease.push_back(name);
+            if (sym.memory.borrow || !sym.memory.alternateBorrows.empty()) toRelease.push_back(name);
         }
         for (const auto& name : toRelease) {
-            if (auto* borrower = scope->resolveLocal(name)) releaseBorrow(borrower);
+            if (auto* borrower = scope->resolveLocal(name)) {
+                releaseBorrow(borrower, lanner::sema::BorrowEndReason::ScopeExit);
+            }
         }
     }
     symbols.popScope();
@@ -946,6 +2320,14 @@ void TypeChecker::popCheckedScope() {
 
 std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNode* expected) {
     if (!expr) throw std::runtime_error("Type error: null expression");
+    // checkExpr recurses once per AST node; without a bound, a deeply nested
+    // expression overflows the C++ stack. The parser rejects nesting above
+    // Parser::kMaxExprDepth, and this re-checks any AST that got here anyway.
+    if (++exprCheckDepth > 4096) {
+        throw std::runtime_error("Type error at " + std::to_string(expr->line) + ":" +
+                                 std::to_string(expr->column) + ": expression nesting is too deep");
+    }
+    struct DepthRollback { int& d; ~DepthRollback() { --d; } } rollback{exprCheckDepth};
 
     auto finish = [&](std::unique_ptr<TypeNode> type) {
         auto* mutableExpr = const_cast<Expr*>(expr);
@@ -964,6 +2346,11 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
 
     switch (expr->kind) {
         case ExprKind::IntLit: {
+            // Every integer literal must fit in 64 bits, whatever its context. An untyped initialiser or a range
+            // start has no type to check the value against, so the value is validated here. Overflow throws.
+            if (!literalFitsU64Text(expr->strValue)) {
+                error(expr, "integer literal does not fit 64 bits");
+            }
             // Atomic[T] stores exactly the payload T in memory. Allow the literal
             // shorthand `a: Atomic[u64] = 0` and preserve the contextual atomic type
             // on the expression for the backend.
@@ -974,7 +2361,9 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 }
                 return finish(cloneType(expected));
             }
-            auto t = makeType(expected && isInteger(expected) ? expected->name : "i32");
+            const bool intLitAdopted = expected && isInteger(expected);
+            auto t = makeType(intLitAdopted ? expected->name : "i32");
+            if (!intLitAdopted) t->isUntypedLiteral = true;
             if (expected && isInteger(expected) && !literalFits(expr, expected)) {
                 error(expr, "integer literal does not fit " + typeToString(expected));
             }
@@ -984,7 +2373,9 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
             return finish(std::move(t));
         }
         case ExprKind::FloatLit: {
-            auto t = makeType(expected && (expected->name == "f32" || expected->name == "f64") ? expected->name : "f64");
+            const bool floatLitAdopted = expected && (expected->name == "f32" || expected->name == "f64");
+            auto t = makeType(floatLitAdopted ? expected->name : "f64");
+            if (!floatLitAdopted) t->isUntypedLiteral = true;
             if (expected && !compatible(t.get(), expected)) {
                 error(expr, "expected " + typeToString(expected) + ", got " + typeToString(t.get()));
             }
@@ -1030,9 +2421,13 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 // the same way a literal adapts to the expected context.
                 std::unique_ptr<TypeNode> ct;
                 if (std::holds_alternative<std::int64_t>(*s->comptimeValue)) {
-                    ct = makeType(expected && isInteger(expected) ? expected->name : "i32");
+                    const bool ctIntAdopted = expected && isInteger(expected);
+                    ct = makeType(ctIntAdopted ? expected->name : "i32");
+                    if (!ctIntAdopted) ct->isUntypedLiteral = true;
                 } else if (std::holds_alternative<double>(*s->comptimeValue)) {
-                    ct = makeType(expected && (expected->name == "f32" || expected->name == "f64") ? expected->name : "f64");
+                    const bool ctFloatAdopted = expected && (expected->name == "f32" || expected->name == "f64");
+                    ct = makeType(ctFloatAdopted ? expected->name : "f64");
+                    if (!ctFloatAdopted) ct->isUntypedLiteral = true;
                 } else if (std::holds_alternative<bool>(*s->comptimeValue)) {
                     ct = makeType("bool");
                 } else {
@@ -1043,9 +2438,27 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 }
                 return finish(std::move(ct));
             }
+            recordOwnershipEvent(s, OwnershipTraceKind::Read, expr->line, expr);
             if (!s->type || !s->type->isRawPointer) {
-                if (s->memory.isMoved()) error(expr, "use of moved value '" + expr->strValue + "'");
-                if (s->memory.hasExclusiveBorrow()) {
+                if (s->memory.isMoved()) error(expr, "'" + expr->strValue + "' was already moved, so it can't be used here");
+                validateOwnershipRead(expr);
+                const bool wholeBindingExclusiveBorrow = std::any_of(
+                    s->memory.activeBorrows.begin(), s->memory.activeBorrows.end(),
+                    [&](const lanner::memory::BorrowRecord& borrow) {
+                        const bool wholeBinding = borrow.place.empty() || borrow.place == s->name;
+                        const bool collectionProjection = borrow.place.size() > s->name.size() &&
+                            borrow.place.compare(0, s->name.size(), s->name) == 0 &&
+                            borrow.place[s->name.size()] == '[';
+                        return borrow.mode == lanner::memory::BorrowMode::Exclusive &&
+                               (wholeBinding || collectionProjection);
+                    });
+                if (wholeBindingExclusiveBorrow) {
+                    // A whole-binding read conflicts with `&mut owner`, but a
+                    // projected expression such as `owner.right[i]` must be
+                    // checked against its actual place by FieldAccess/Index.
+                    // Rejecting every root identifier here erased that
+                    // projection context and incorrectly blocked disjoint
+                    // sibling access while `&mut owner.left` was active.
                     error(expr, "cannot access '" + expr->strValue + "' while an exclusive borrow is active");
                 }
             }
@@ -1082,7 +2495,8 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 if (expected && !compatible(pointee.get(), expected)) error(expr, "expected " + typeToString(expected) + ", got " + typeToString(pointee.get()));
                 return finish(std::move(pointee));
             }
-            auto inner = ((expr->op == "+" || expr->op == "-") && expected && isNumeric(expected))
+            auto inner = (((expr->op == "+" || expr->op == "-") && expected && isNumeric(expected)) ||
+                          (expr->op == "~" && expected && isInteger(expected)))
                 ? checkExpr(expr->value.get(), expected)
                 : inferExprType(expr->value.get());
             if (expr->op == "&raw") {
@@ -1108,7 +2522,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 const bool mut = expr->op == "&mut";
                 const auto mode = mut ? lanner::memory::BorrowMode::Exclusive : lanner::memory::BorrowMode::Shared;
                 if (!lanner::memory::mayBeginBorrow(owner->memory, mode, borrowPlace(expr->value.get()))) {
-                    error(expr, mut ? "cannot create &mut while the value is already borrowed"
+                    error(expr, mut ? "can't take a mutable reference here: the value is already in use through another reference. Finish using that reference first."
                                     : "cannot create a shared reference while the value has a mutable borrow");
                 }
                 inner->isReference = true;
@@ -1132,6 +2546,9 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
             }
             if (expr->op == "~") {
                 if (!isInteger(inner.get())) error(expr, "'~' requires an integer operand");
+                if (expected && !compatible(inner.get(), expected)) {
+                    error(expr, "expected " + typeToString(expected) + ", got " + typeToString(inner.get()));
+                }
                 return finish(std::move(inner));
             }
             error(expr, "unknown unary operator '" + expr->op + "'");
@@ -1199,6 +2616,17 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 elementType->isReference = false;
                 elementType->isMutable = false;
                 t = std::move(expectedArray);
+            } else if (expectedArray && expectedArray->isArray && expr->elementTypeName.empty()) {
+                // A dynamic array literal adopts the declared element type, so literal elements
+                // take it: `b: []u8 = [1, 2, 3]` is a []u8, exactly like a fixed-array literal.
+                elementType = cloneType(expectedArray.get());
+                elementType->isArray = false;
+                elementType->fixedArraySize.reset();
+                elementType->isOptional = false;
+                elementType->origin = {};
+                elementType->isReference = false;
+                elementType->isMutable = false;
+                t = std::move(expectedArray);
             } else {
                 if (!expr->elementTypeName.empty()) {
                     t = makeType(expr->elementTypeName, true);
@@ -1227,7 +2655,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                 if (arg->kind == ExprKind::Identifier && !isCopyType(elementType.get())) {
                     if (auto* source = symbols.resolve(arg->strValue)) {
                         rejectMoveWhileBorrowed(source, arg.get(), "array literal");
-                        source->memory.markMoved();
+                        markOwnershipMoved(source, arg.get());
                     }
                 }
             }
@@ -1243,7 +2671,21 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
             return finish(std::move(t));
         }
         case ExprKind::FieldAccess: {
-            auto t = checkFieldAccess(expr);
+            std::unique_ptr<TypeNode> t;
+            {
+                ProjectionBaseGuard projectionBase(ownershipProjectionBaseDepth);
+                t = checkFieldAccess(expr);
+            }
+            validateOwnershipRead(expr);
+            const std::string projectedRoot = borrowRoot(expr);
+            const std::string projectedPlace = borrowPlace(expr);
+            if (!projectedRoot.empty() && projectedPlace.find('.') != std::string::npos &&
+                projectedPlace.find('[') == std::string::npos &&
+                projectedPlace.find(':') == std::string::npos) {
+                if (auto* owner = symbols.resolve(projectedRoot)) {
+                    recordOwnershipEvent(owner, OwnershipTraceKind::Read, expr->line, expr);
+                }
+            }
             // Provenance needs to follow a field only when that field can itself
             // carry a borrow/region dependency. Avoid re-resolving nominal enum/struct
             // qualified constants such as `Color.White`, whose target is a type name.
@@ -1254,7 +2696,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
                     (structs.count(expr->target->strValue) || enums.count(expr->target->strValue));
                 if (!qualifiedTypeConstant) {
                     auto target = inferExprType(expr->target.get());
-                    mergeNestedOrigins(t.get(), target.get());
+                    projectNestedOrigins(t.get(), target.get(), expr->field);
                 }
             }
             if (expected && !compatible(t.get(), expected)) error(expr, "expected " + typeToString(expected) + ", got " + typeToString(t.get()));
@@ -1398,33 +2840,93 @@ std::unique_ptr<TypeNode> TypeChecker::checkExpr(const Expr* expr, const TypeNod
     throw std::runtime_error("Unreachable expression kind");
 }
 
+// Teaching diagnostic: `total = 0` is an i32, and a later i64 value cannot combine with it. Name the
+// starting value and show the declaration that fixes it, instead of a bare "expected i32, got i64".
+void TypeChecker::teachLiteralDefault(const std::string& name, const TypeNode* target, const Expr* value) {
+    if (!target || !isInteger(target) || name.empty()) return;
+    const Symbol* sym = symbols.resolve(name);
+    if (!sym || !sym->literalDefault) return;
+    auto valueType = inferExprType(value);
+    if (!valueType || !isInteger(valueType.get()) || valueType->name == target->name) return;
+    error(value, "'" + name + "' has type " + target->name + " only because its starting value has no type, so it can't be used together with a value of type " +
+                 valueType->name + ". Declare its type when you create it, for example `" + name + ": " +
+                 valueType->name + " = 0`.");
+}
+
 std::unique_ptr<TypeNode> TypeChecker::checkBinaryOp(const Expr* expr, const TypeNode* expected) {
     const std::string& op = expr->op;
     const bool expectedNumeric = expected && isNumeric(expected);
     const bool arithmeticLike = op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
                                 op == "|" || op == "&" || op == "^" || op == "<<" || op == ">>";
-    auto left = arithmeticLike && expectedNumeric ? checkExpr(expr->left.get(), expected)
-                                                  : inferExprType(expr->left.get());
+    // Lanner 4.0.0: a numeric literal on the LEFT adopts the type of a non-literal right operand
+    // (`48 + digit % 10`, `1 << n`), exactly like a literal on the right already adopted the left's.
+    const auto isNumericLiteral = [](const Expr* e) {
+        while (e && e->kind == ExprKind::UnaryOp && (e->op == "-" || e->op == "+")) e = e->value.get();
+        return e && (e->kind == ExprKind::IntLit || e->kind == ExprKind::FloatLit);
+    };
+    std::unique_ptr<TypeNode> left;
+    std::unique_ptr<TypeNode> right;
+    if (!(arithmeticLike && expectedNumeric) && op != "&&" && op != "||" &&
+        isNumericLiteral(expr->left.get()) && !isNumericLiteral(expr->right.get())) {
+        right = inferExprType(expr->right.get());
+        if (isNumeric(right.get()) && !right->isRawPointer) {
+            left = checkExpr(expr->left.get(), right.get());
+        } else {
+            right.reset();
+        }
+    }
+    if (!left) {
+        left = arithmeticLike && expectedNumeric ? checkExpr(expr->left.get(), expected)
+                                                 : inferExprType(expr->left.get());
+    }
+
+    // A logical RHS is conditionally evaluated. Type-check it from the state
+    // after the left operand, then merge its effects with the short-circuit path.
+    // Literal left operands let us eliminate an unreachable RHS conservatively.
+    const bool logicalShortCircuit = op == "&&" || op == "||";
+    const std::optional<OwnershipSnapshot> afterLeft = logicalShortCircuit
+        ? std::optional<OwnershipSnapshot>(snapshotOwnership()) : std::nullopt;
 
     if (left->isRawPointer && (op == "+" || op == "-")) {
         if (unsafeDepth <= 0) error(expr, "raw pointer arithmetic requires an unsafe block");
-        auto right = inferExprType(expr->right.get());
-        if (isInteger(right.get())) return cloneType(left.get());
+        auto pointerOffset = inferExprType(expr->right.get());
+        if (isInteger(pointerOffset.get())) return cloneType(left.get());
         error(expr, "raw pointer arithmetic requires an integer offset");
     }
     if (left->isRawPointer && (op == "+") ) {
-        auto right = inferExprType(expr->right.get());
-        if (isInteger(right.get())) return cloneType(left.get());
+        auto pointerOffset = inferExprType(expr->right.get());
+        if (isInteger(pointerOffset.get())) return cloneType(left.get());
     }
-    if ((op == "+") && isInteger(left.get())) {
-        auto right = inferExprType(expr->right.get());
+    if (left && isInteger(left.get()) && expr->left->kind == ExprKind::Identifier) {
+        teachLiteralDefault(expr->left->strValue, left.get(), expr->right.get());
+    }
+    if ((op == "+") && isInteger(left.get()) && !right) {
+        // Type the right operand once, in the left operand's context, so literal-only
+        // subtrees such as (17 % 3) adopt the left type instead of defaulting to i32.
+        // Probing it context-free here used to commit an i32 and break `a + ((17 % 3) * a)`.
+        right = checkExpr(expr->right.get(), left.get());
         if (right->isRawPointer) {
             if (unsafeDepth <= 0) error(expr, "raw pointer arithmetic requires an unsafe block");
             return cloneType(right.get());
         }
     }
-    auto right = checkExpr(expr->right.get(), left.get());
+    if (!right) right = checkExpr(expr->right.get(), left.get());
 
+    if (logicalShortCircuit && afterLeft) {
+        const OwnershipSnapshot afterRight = snapshotOwnership();
+        const bool constantLeft = expr->left && expr->left->kind == ExprKind::BoolLit;
+        const bool leftValue = constantLeft && expr->left->strValue == "true";
+        const bool rhsAlwaysEvaluated = constantLeft &&
+            ((op == "&&" && leftValue) || (op == "||" && !leftValue));
+        const bool rhsNeverEvaluated = constantLeft && !rhsAlwaysEvaluated;
+        if (rhsNeverEvaluated) {
+            restoreOwnership(*afterLeft);
+        } else if (rhsAlwaysEvaluated) {
+            restoreOwnership(afterRight);
+        } else {
+            restoreOwnership(joinOwnershipSnapshots(*afterLeft, afterRight));
+        }
+    }
 
     if (op == "&&" || op == "||") {
         if (!isBoolean(left.get()) || !isBoolean(right.get())) error(expr, "logical operators require bool operands");
@@ -1643,6 +3145,20 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
             return makeType("i64");
         }
 
+        if (name == "parseF64") {
+            // Lanner 4.0.0: parseF64(bytes, start, len) parses the decimal text bytes[start..start+len).
+            // A compiler written in Lanner needs this because it keeps token text in byte arrays.
+            if (expr->args.size() != 3) error(expr, "parseF64() takes a []u8, a start index and a length");
+            auto bytes = inferExprType(expr->args[0].get());
+            if (!bytes->isArray || bytes->fixedArraySize || bytes->name != "u8") {
+                error(expr, "parseF64() takes a []u8 (or &[]u8) as its first argument");
+            }
+            checkExpr(expr->args[1].get(), makeType("usize").get());
+            checkExpr(expr->args[2].get(), makeType("usize").get());
+            auto result = makeType("f64");
+            if (expected && !compatible(result.get(), expected)) error(expr, "expected " + typeToString(expected) + ", got " + typeToString(result.get()));
+            return result;
+        }
         if (name == "readFile") {
             if (expr->args.size() != 1) error(expr, "readFile() takes exactly one argument");
             checkExpr(expr->args[0].get(), makeType("string").get());
@@ -2371,8 +3887,49 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
             error(expr, "function '" + fn->name + "' expects " + std::to_string(fn->params.size()) +
                           " arguments, got " + std::to_string(expr->args.size()));
         }
+        const auto argumentMark = argumentBorrows_.size();
         for (std::size_t i = 0; i < expr->args.size(); ++i) {
+            // Two-phase: an argument's reference is only reserved while later arguments are evaluated and
+            // is used at the call. Copies of the owner taken in later arguments finish before the call, so
+            // they are sound and are accepted (`f(&mut x, x.len)`). Borrows created in later arguments are
+            // checked below against the borrows that are still held.
             auto argumentType = checkExpr(expr->args[i].get(), fn->params[i].type.get());
+            if ((argumentType->isReference || isView(argumentType.get())) && !argumentType->origin.binding.empty()) {
+                // A reference argument holds its owner for the rest of this call. Two arguments that
+                // conflict on overlapping places are rejected, as in f(&mut x, &mut x) and f(&mut x, &x).
+                const auto owner = argumentType->origin.binding;
+                // A borrow written in the argument list is `&x` or `&mut x`, a unary expression whose operand
+                // is `value`. Its place distinguishes disjoint fields and literal indices.
+                const Expr* argument = expr->args[i].get();
+                const bool isBorrowExpression = argument->kind == ExprKind::UnaryOp &&
+                                                (argument->op == "&" || argument->op == "&mut");
+                const auto place = isBorrowExpression ? borrowPlace(argument->value.get()) : std::string{};
+                // The loan is exclusive when the caller writes `&mut x`, or when an exclusive reference is passed
+                // to an exclusive parameter. An exclusive reference passed to a shared parameter is a shared
+                // reborrow, because the callee cannot write through it.
+                const bool paramIsExclusive = fn->params[i].type->isMutable || isExclusiveView(fn->params[i].type.get());
+                const bool writtenBorrow = argument->kind == ExprKind::UnaryOp && argument->op == "&mut";
+                const auto mode = (writtenBorrow || (paramIsExclusive &&
+                                  (argumentType->isMutable || isExclusiveView(argumentType.get()))))
+                                      ? lanner::memory::BorrowMode::Exclusive
+                                      : lanner::memory::BorrowMode::Shared;
+                argumentBorrows_.push_back({owner, mode, place});
+                // A call argument accesses the owner like any other borrow. Record it as a borrow event so the
+                // ownership liveness pass decides the conflict with a live `let` holder (`m = &mut x` used
+                // after `f(&x)` conflicts; a holder that is already finished does not).
+                // Only an explicit `&x` / `&mut x` argument is a new access. A reference passed through
+                // (`f(param)`, a reborrow) reuses a borrow that the caller already holds, and it may be the
+                // last use of a holder that is still in the same argument list.
+                const bool explicitBorrowArgument = expr->args[i]->kind == ExprKind::UnaryOp &&
+                                                    (expr->args[i]->op == "&" || expr->args[i]->op == "&mut");
+                if (auto* ownerSym = symbols.resolve(owner); ownerSym && explicitBorrowArgument) {
+                    recordBorrowAccess(ownerSym,
+                                       mode == lanner::memory::BorrowMode::Exclusive
+                                           ? lanner::sema::BorrowCfgEventKind::ExclusiveAccess
+                                           : lanner::sema::BorrowCfgEventKind::SharedAccess,
+                                       expr->args[i].get(), place);
+                }
+            }
             if (!fn->params[i].type->isReference && !isView(fn->params[i].type.get())) {
                 rejectBorrowedOwnerProjection(expr->args[i].get(), argumentType.get(), "owning function argument");
             }
@@ -2382,17 +3939,38 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
                 // arena-backed storage would otherwise be able to outlive its source.
                 // Until function signatures carry a precise provenance contract, reject
                 // this conservatively with the origin named in the diagnostic.
-                error(expr, "cannot pass a value containing " + shortLivedOriginDescription(argumentType.get()) +
+                error(expr, "can't pass a reference to " + shortLivedOriginDescription(argumentType.get()) +
                             " to an owning parameter");
             }
             // Passing an owned non-copy value transfers ownership into the call.
             if (expr->args[i]->kind == ExprKind::Identifier && !fn->params[i].type->isReference && !isView(fn->params[i].type.get())) {
-                if (auto* src = symbols.resolve(expr->args[i]->strValue); src && !isCopyType(src->type)) {
+                rejectStaticMove(expr->args[i].get());
+                // Comptime constants never carry a Symbol::type (they have no storage) and are always
+                // copyable; without this guard the first by-value use marked the shared constant as
+                // moved and every later use in the program was rejected.
+                if (auto* src = symbols.resolve(expr->args[i]->strValue); src && !src->isComptime && !isCopyType(src->type)) {
                     rejectMoveWhileBorrowed(src, expr->args[i].get(), "owning function argument");
-                    src->memory.markMoved();
+                    markOwnershipMoved(src, expr->args[i].get());
                 }
             }
         }
+        // The borrows held by this call's arguments are checked at the call, when they are all live together.
+        // A borrow created and finished while a later argument is evaluated (for example a nested call that
+        // returns a plain value) is not held here, and it never conflicts. Borrows still held here conflict
+        // only if they overlap and at least one is exclusive: `f(&mut x, &mut x)`, `f(&mut x, &x)`.
+        for (std::size_t a = argumentMark; a < argumentBorrows_.size(); ++a) {
+            for (std::size_t b = a + 1; b < argumentBorrows_.size(); ++b) {
+                const auto& first = argumentBorrows_[a];
+                const auto& second = argumentBorrows_[b];
+                if (first.owner == second.owner && lanner::memory::placesOverlap(first.place, second.place) &&
+                    (first.mode == lanner::memory::BorrowMode::Exclusive ||
+                     second.mode == lanner::memory::BorrowMode::Exclusive)) {
+                    error(expr, "'" + first.owner + "' can't be passed twice in one call when one use is mutable. Pass separate values instead.");
+                }
+            }
+        }
+        // The call's arguments are complete, so their borrows end here. A returned borrow is tracked separately.
+        argumentBorrows_.resize(argumentMark);
         auto result = cloneType(fn->returnType.get());
         const auto returnBorrow = functionReturnBorrowParam.find(fn->name);
         if (returnBorrow != functionReturnBorrowParam.end() &&
@@ -2529,6 +4107,27 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
             if (member == "equalsIgnoreCase") { if (expr->args.size()!=1) error(expr,"equalsIgnoreCase() takes one string"); checkExpr(expr->args[0].get(),makeType("string").get()); return makeType("bool"); }
         }
         if (target->isArray) {
+            // Lanner 4.0.0: a field chain rooted at a variable (`lx.tokens`, `ps.lx.pool`) can be
+            // mutated in place through an owned local or a `&mut` reference to the struct.
+            const auto fieldChainRoot = [](const Expr* e) -> const Expr* {
+                while (e && e->kind == ExprKind::FieldAccess) e = e->target.get();
+                return e && e->kind == ExprKind::Identifier ? e : nullptr;
+            };
+            const auto allowFieldChainMutation = [&](const Expr* targetExpr, const char* verb) -> bool {
+                if (targetExpr->kind != ExprKind::FieldAccess) return false;
+                const Expr* root = fieldChainRoot(targetExpr);
+                if (!root) return false;
+                auto* owner = symbols.resolve(root->strValue);
+                if (!owner) return false;
+                if (owner->type && owner->type->isReference) {
+                    if (!owner->type->isMutable) error(expr, std::string(verb) + "() through an immutable reference; take '&mut'");
+                    return true;
+                }
+                if (owner->isConst) error(expr, std::string("cannot ") + verb + " into a field of a const value");
+                if (owner->memory.isMoved()) error(expr, std::string("cannot ") + verb + " into a field of a moved value");
+                if (owner->memory.hasAnyBorrow()) error(expr, std::string("cannot ") + verb + " while the value has an active borrow/view");
+                return true;
+            };
             // Ergonomic dynamic-array constructors:
             //   []T.new()
             //   []T.with_capacity(n)
@@ -2572,11 +4171,35 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
                             if (owner->memory.hasAnyBorrow()) error(expr, "cannot reserve while the array has an active borrow/view");
                         }
                     }
-                } else if (!targetWasMutableReference) {
-                    error(expr, "reserve() requires an owned array or &mut []T");
+                } else if (!targetWasMutableReference && !allowFieldChainMutation(field->target.get(), "reserve")) {
+                    error(expr, "reserve() requires an owned array, a field of an owned/&mut struct, or &mut []T");
                 }
                 checkExpr(expr->args[0].get(), makeType("usize").get());
                 return makeType("void");
+            }
+            if (field->field == "pop") {
+                // Lanner 4.0.0: removes and returns the last element; traps on an empty array.
+                if (target->fixedArraySize) error(expr, "fixed arrays have no pop()");
+                if (!expr->args.empty()) error(expr, "pop() takes no arguments");
+                auto elem = cloneType(target.get());
+                elem->isArray = false;
+                elem->fixedArraySize.reset();
+                elem->origin = {};
+                elem->isReference = false;
+                elem->isMutable = false;
+                if (!isCopyType(elem.get())) error(expr, "pop() is available for arrays of copy element types (integers, floats, bool, char)");
+                if (field->target->kind == ExprKind::Identifier) {
+                    if (!targetWasMutableReference) {
+                        if (auto* owner = symbols.resolve(field->target->strValue)) {
+                            if (owner->isConst) error(expr, "cannot pop from const array");
+                            if (owner->memory.isMoved()) error(expr, "cannot pop from moved array");
+                            if (owner->memory.hasAnyBorrow()) error(expr, "cannot pop while the array has an active borrow/view");
+                        }
+                    }
+                } else if (!targetWasMutableReference && !allowFieldChainMutation(field->target.get(), "pop")) {
+                    error(expr, "pop() requires an owned array, a field of an owned/&mut struct, or &mut []T");
+                }
+                return elem;
             }
             if (field->field == "push") {
                 if (target->fixedArraySize) error(expr, "fixed arrays have no push(); use an index assignment");
@@ -2590,13 +4213,15 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
                         if (auto* owner = symbols.resolve(field->target->strValue)) {
                             if (owner->isConst) error(expr, "cannot push into const array");
                             if (owner->memory.isMoved()) error(expr, "cannot push into moved array");
-                            if (owner->memory.hasAnyBorrow()) error(expr, "cannot push while the array has an active borrow/view");
+                            if (owner->memory.hasAnyBorrow()) error(expr, "can't add to this array while a view of it is still in use. Finish using the view first.");
                         }
                     }
                 } else if (targetWasMutableReference) {
                     // Allowed through an explicit &mut reference.
+                } else if (allowFieldChainMutation(field->target.get(), "push")) {
+                    // Allowed through a field chain rooted at an owned local or a &mut struct.
                 } else {
-                    error(expr, "push() requires an owned array or &mut []T");
+                    error(expr, "push() requires an owned array, a field of an owned/&mut struct, or &mut []T");
                 }
 
                 auto elem = cloneType(target.get());
@@ -2612,7 +4237,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkCall(const Expr* expr, const TypeNod
                 if (expr->args[0]->kind == ExprKind::Identifier && !isCopyType(elem.get())) {
                     if (auto* source = symbols.resolve(expr->args[0]->strValue)) {
                         rejectMoveWhileBorrowed(source, expr->args[0].get(), "push()");
-                        source->memory.markMoved();
+                        markOwnershipMoved(source, expr->args[0].get());
                     }
                 }
                 if (field->target->kind == ExprKind::Identifier) {
@@ -2650,8 +4275,9 @@ std::unique_ptr<TypeNode> TypeChecker::checkFieldAccess(const Expr* expr) {
     if (expr->target->kind == ExprKind::Identifier) {
         auto* owner = symbols.resolve(expr->target->strValue);
         if (!owner) error(expr, "unknown value '" + expr->target->strValue + "'");
-        if (owner->memory.isMoved()) error(expr, "use of moved value '" + expr->target->strValue + "'");
+        if (owner->memory.isMoved()) error(expr, "'" + expr->target->strValue + "' was already moved, so it can't be used here");
         const std::string place = borrowPlace(expr);
+        recordBorrowAccess(owner, lanner::sema::BorrowCfgEventKind::SharedAccess, expr, place);
         if (!lanner::memory::mayAccess(owner->memory, lanner::memory::BorrowMode::Shared, place)) {
             error(expr, "cannot access '" + place + "' while a conflicting mutable borrow is active");
         }
@@ -2670,9 +4296,41 @@ std::unique_ptr<TypeNode> TypeChecker::checkFieldAccess(const Expr* expr) {
     error(expr, "struct '" + target->name + "' has no field '" + expr->field + "'");
 }
 
+// `name[b: e]` with an identifier lower bound parses as a struct literal because it shares
+// the `Name[field: value]` syntax. When no struct of that name exists but a binding of that
+// name holds an array or View, the source is really a slice expression: rewrite the node in
+// place into `name[b: e]` so the slice rules (usize bounds, range checks) apply and the
+// diagnostic is an index-type error instead of a bogus "unknown struct".
+bool TypeChecker::reinterpretStructLitAsSlice(const Expr* expr) {
+    if (expr->kind != ExprKind::StructLit || expr->fields.size() != 1) return false;
+    Symbol* source = symbols.resolve(expr->structName);
+    if (!source || !source->type || source->memory.isMoved()) return false;
+    if (!source->type->isArray && !isView(source->type)) return false;
+    auto* mutableExpr = const_cast<Expr*>(expr);
+    auto lower = std::make_unique<Expr>();
+    lower->kind = ExprKind::Identifier;
+    lower->line = expr->line;
+    lower->column = expr->column;
+    lower->strValue = expr->fields.front().first;
+    mutableExpr->target = std::make_unique<Expr>();
+    mutableExpr->target->kind = ExprKind::Identifier;
+    mutableExpr->target->line = expr->line;
+    mutableExpr->target->column = expr->column;
+    mutableExpr->target->strValue = expr->structName;
+    mutableExpr->args.push_back(std::move(lower));
+    mutableExpr->args.push_back(std::move(mutableExpr->fields.front().second));
+    mutableExpr->fields.clear();
+    mutableExpr->structName.clear();
+    mutableExpr->kind = ExprKind::Slice;
+    return true;
+}
+
 std::unique_ptr<TypeNode> TypeChecker::checkStructLiteral(const Expr* expr) {
     auto it = structs.find(expr->structName);
-    if (it == structs.end()) error(expr, "unknown struct '" + expr->structName + "'");
+    if (it == structs.end()) {
+        if (reinterpretStructLitAsSlice(expr)) return checkExpr(expr, nullptr);
+        error(expr, "unknown struct '" + expr->structName + "'");
+    }
 
     std::map<std::string, const Expr*> supplied;
     for (const auto& f : expr->fields) {
@@ -2684,22 +4342,29 @@ std::unique_ptr<TypeNode> TypeChecker::checkStructLiteral(const Expr* expr) {
         if (fit == supplied.end()) error(expr, "missing field '" + f.name + "' in struct literal");
         auto fieldType = checkExpr(fit->second, f.type.get());
         mergeNestedOrigins(result.get(), fieldType.get());
+        appendOriginsAtProjection(result.get(), f.name, fieldType.get());
         rejectBorrowedOwnerProjection(fit->second, f.type.get(), "struct literal");
         // Struct construction transfers ownership of owned field values.
         if (fit->second->kind == ExprKind::Identifier && !isCopyType(f.type.get())) {
             if (auto* source = symbols.resolve(fit->second->strValue)) {
                 rejectMoveWhileBorrowed(source, fit->second, "struct literal");
-                source->memory.markMoved();
+                markOwnershipMoved(source, fit->second);
             }
         }
     }
     if (supplied.size() != it->second->fields.size()) error(expr, "unknown field in struct literal");
+    result->nestedOriginsProjectionComplete = true;
+    refreshFlatNestedOrigins(result.get());
 
     return result;
 }
 
 std::unique_ptr<TypeNode> TypeChecker::checkIsMatch(const Expr* expr) {
     auto result = inferExprType(expr->left.get());
+    if (expr->matchKind == "Some") {
+        if (!result->isOptional) error(expr, "'is Some' requires an Optional value");
+        return makeType("bool");
+    }
     if (!isResult(result.get())) error(expr, "'is Ok/Err' requires a Result value");
     if (expr->matchKind != "Ok" && expr->matchKind != "Err") error(expr, "unknown Result match kind");
     return makeType("bool");
@@ -2720,7 +4385,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkResultLiteral(const Expr* expr, cons
     if (expr->value->kind == ExprKind::Identifier && !isCopyType(payloadType)) {
         if (auto* source = symbols.resolve(expr->value->strValue)) {
             rejectMoveWhileBorrowed(source, expr->value.get(), "Result construction");
-            source->memory.markMoved();
+            markOwnershipMoved(source, expr->value.get());
         }
     }
     return resultType;
@@ -2760,6 +4425,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
             if (!sym) error(expr, "unknown assignment target '" + expr->strValue + "'");
             if (sym->isConst) error(expr, "cannot assign to const '" + expr->strValue + "'");
             if (sym->memory.isMoved()) error(expr, "cannot assign to moved value '" + expr->strValue + "'");
+            recordBorrowAccess(sym, lanner::sema::BorrowCfgEventKind::ExclusiveAccess, expr, sym->name);
             if (sym->memory.hasAnyBorrow()) error(expr, "cannot modify '" + expr->strValue + "' while it is borrowed");
 
             // An identifier bound to &mut T denotes the borrowed T for lvalue
@@ -2768,7 +4434,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
             // field/index mutation through the same exclusive reference.
             auto target = cloneType(sym->type);
             if (target->isReference) {
-                if (!target->isMutable) error(expr, "cannot modify through a read-only reference");
+                if (!target->isMutable) error(expr, "can't change this value through a read-only reference. Take the reference as mutable (&mut) to allow changes.");
                 target->isReference = false;
                 target->isMutable = false;
                 target->origin = {};
@@ -2777,12 +4443,14 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
             return target;
         }
         case ExprKind::FieldAccess: {
+            ProjectionBaseGuard projectionBase(ownershipProjectionBaseDepth);
             std::unique_ptr<TypeNode> target;
             if (expr->target->kind == ExprKind::Identifier) {
                 auto* owner = symbols.resolve(expr->target->strValue);
                 if (!owner) error(expr, "unknown assignment owner '" + expr->target->strValue + "'");
                 if (owner->memory.isMoved()) error(expr, "cannot modify a moved value");
                 const auto place = borrowPlace(expr);
+                recordBorrowAccess(owner, lanner::sema::BorrowCfgEventKind::ExclusiveAccess, expr, place);
                 if (!lanner::memory::mayAccess(owner->memory, lanner::memory::BorrowMode::Exclusive, place)) {
                     error(expr, "cannot modify '" + place + "' while a conflicting borrow is active");
                 }
@@ -2790,7 +4458,7 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
             } else {
                 target = inferExprType(expr->target.get());
             }
-            if (target->isReference && !target->isMutable) error(expr, "cannot modify through a read-only reference");
+            if (target->isReference && !target->isMutable) error(expr, "can't change this value through a read-only reference. Take the reference as mutable (&mut) to allow changes.");
             auto fieldType = checkFieldAccess(expr);
             const_cast<Expr*>(expr)->checkedType = cloneType(fieldType.get());
             return fieldType;
@@ -2818,14 +4486,15 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
                 pointee->isRawPointer = false; pointee->isMutable = false;
                 return pointee;
             }
-            if (target->name == "View") error(expr, "cannot modify through a read-only View; use EditView");
+            if (target->name == "View") error(expr, "can't change this View: it is read-only. Use EditView to allow changes.");
             if (target->isReference) {
-                if (!target->isMutable) error(expr, "cannot modify through a read-only reference");
+                if (!target->isMutable) error(expr, "can't change this value through a read-only reference. Take the reference as mutable (&mut) to allow changes.");
             } else if (target->name != "EditView") {
                 const auto root = borrowRoot(expr->target.get());
                 if (!root.empty()) {
                     if (auto* owner = symbols.resolve(root)) {
-                        const auto place = borrowPlace(expr->target.get());
+                        const auto place = borrowPlace(expr);
+                        recordBorrowAccess(owner, lanner::sema::BorrowCfgEventKind::ExclusiveAccess, expr, place);
                         if (!lanner::memory::mayAccess(owner->memory, lanner::memory::BorrowMode::Exclusive, place)) {
                             error(expr, "cannot modify '" + place + "' while a conflicting borrow is active");
                         }
@@ -2840,17 +4509,83 @@ std::unique_ptr<TypeNode> TypeChecker::checkLValue(const Expr* expr) {
 }
 
 void TypeChecker::checkStmt(const Stmt* stmt) {
-    if (!stmt) return;
+    const FlowOutcomes outcomes = checkStmtFlow(stmt);
+    if (outcomes.fallsThrough) {
+        if (outcomes.fallthrough) restoreOwnership(*outcomes.fallthrough);
+        return;
+    }
+    if (outcomes.returns) restoreOwnership(*outcomes.returns);
+    else if (outcomes.breaks) restoreOwnership(*outcomes.breaks);
+    else if (outcomes.continues) restoreOwnership(*outcomes.continues);
+}
 
+TypeChecker::FlowOutcomes TypeChecker::checkStmtFlow(const Stmt* stmt) {
+    FlowOutcomes outcomes;
+    if (!stmt) {
+        outcomes.fallsThrough = true;
+        outcomes.fallthrough = snapshotOwnership();
+        return outcomes;
+    }
+    if (++stmtFlowDepth > 1024) {
+        --stmtFlowDepth;
+        throw std::runtime_error("Type error at " + std::to_string(stmt->line) + ":" +
+                                 std::to_string(stmt->column) + ": statement nesting is too deep");
+    }
+    struct StmtFlowRollback { int& d; ~StmtFlowRollback() { --d; } } stmtFlowRollback{stmtFlowDepth};
+    // Loop nesting is bounded explicitly, shared with the native checker (v12: 12, lifted
+    // from 9 with the native's loop-analysis memo active; the native keeps a bounded-work
+    // budget as its fail-closed backstop).
+    const bool isLoopStmt = stmt->kind == StmtKind::While || stmt->kind == StmtKind::For;
+    if (isLoopStmt && loopFlowDepth >= 12) {
+        throw std::runtime_error("Type error at " + std::to_string(stmt->line) + ":" +
+                                 std::to_string(stmt->column) + ": loop nesting is too deep (limit 12)");
+    }
+    if (isLoopStmt) ++loopFlowDepth;
+    struct LoopFlowRollback { int& d; bool active; ~LoopFlowRollback() { if (active) --d; } } loopFlowRollback{loopFlowDepth, isLoopStmt};
+
+    const Stmt* previousOwnershipTraceStmt = currentOwnershipTraceStmt;
+    const Stmt* previousBorrowTraceStmt = currentBorrowTraceStmt;
+    currentOwnershipTraceStmt = stmt;
+    currentBorrowTraceStmt = stmt;
+    struct OwnershipTraceScope {
+        const Stmt*& ownershipCurrent;
+        const Stmt* previousOwnership;
+        const Stmt*& borrowCurrent;
+        const Stmt* previousBorrow;
+        ~OwnershipTraceScope() {
+            ownershipCurrent = previousOwnership;
+            borrowCurrent = previousBorrow;
+        }
+    } ownershipTraceScope{currentOwnershipTraceStmt, previousOwnershipTraceStmt,
+                          currentBorrowTraceStmt, previousBorrowTraceStmt};
+
+    bool explicitFlow = false;
     switch (stmt->kind) {
-        case StmtKind::UnsafeBlock:
+        case StmtKind::UnsafeBlock: {
             ++unsafeDepth;
-            checkBlock(stmt->body);
-            --unsafeDepth;
+            try {
+                outcomes = checkBlockFlow(stmt->body);
+                --unsafeDepth;
+            } catch (...) {
+                --unsafeDepth;
+                throw;
+            }
+            explicitFlow = true;
             break;
+        }
 
         case StmtKind::ExprStmt:
             inferExprType(stmt->expr.get());
+            // `trap()` lowers to `llvm.trap` followed by `unreachable`; it has
+            // no runtime fallthrough edge. Preserving that fact here is
+            // important for guarded ownership transfers whose matching path
+            // traps while the tag-mismatch path continues with the source owner.
+            if (stmt->expr && stmt->expr->kind == ExprKind::Call &&
+                stmt->expr->callee && stmt->expr->callee->kind == ExprKind::Identifier &&
+                stmt->expr->callee->strValue == "trap") {
+                outcomes.fallsThrough = false;
+                explicitFlow = true;
+            }
             break;
 
         case StmtKind::Assign:
@@ -2865,15 +4600,29 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                                               : symbols.resolve(stmt->assignTarget);
             }
 
+            // Replacing an owned value while a view or reference into it is still live would leave that
+            // view pointing at freed or reused memory. Same rule as push()/pop(): the owner must have no
+            // active borrow when it is reassigned.
+            if (existing && !stmt->declaredType && existing->type && !existing->type->isReference &&
+                existing->memory.hasAnyBorrow()) {
+                error(stmt->assignValue.get(), "can't replace this value while a view or reference to it is still in use. Finish using that view first.");
+            }
             std::unique_ptr<TypeNode> targetType;
+            // `name = value` is a pointee write when `name` is an existing
+            // mutable reference. Keep that distinct from replacing/reinitializing
+            // the local reference binding itself; the latter needs an explicit
+            // typed declaration in the current syntax.
+            bool assignmentThroughReference = false;
             if (targetExpr) targetType = checkLValue(targetExpr);
             else if (existing && existing->isConst) {
                 throw std::runtime_error("Assignment at line " + std::to_string(stmt->line) +
                                          " modifies const '" + stmt->assignTarget + "'");
-            } else if (existing && existing->type && existing->type->isReference) {
+            } else if (existing && existing->type && existing->type->isReference && !stmt->declaredType) {
                 // A plain identifier assignment to &mut T mutates the pointee; it
                 // never rebinds the reference itself. Reuse the same transparent
-                // lvalue rule as checkLValue(identifier).
+                // lvalue rule as checkLValue(identifier), and preserve that fact
+                // through the state update below.
+                assignmentThroughReference = true;
                 targetType = cloneType(existing->type);
                 if (!targetType->isMutable) {
                     throw std::runtime_error("Assignment at line " + std::to_string(stmt->line) +
@@ -2885,6 +4634,43 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                 targetType->nestedOrigins.clear();
             }
 
+            // A write through a `&mut` holder is an exclusive access to the holder's owner, made through the
+            // holder. The holder keeps its own borrow records (memory.borrow / alternateBorrows), so attribute
+            // the write to each of them. That keeps the borrow live up to this statement: a shared access
+            // earlier while the holder is still used later is a conflict (`*m = 2` is a use of `m`).
+            if (assignmentThroughReference && existing) {
+                std::vector<lanner::memory::BorrowRecord> holderRecords;
+                if (existing->memory.borrow) holderRecords.push_back(*existing->memory.borrow);
+                holderRecords.insert(holderRecords.end(), existing->memory.alternateBorrows.begin(),
+                                     existing->memory.alternateBorrows.end());
+                for (const auto& record : holderRecords) {
+                    auto* pointeeOwner = symbols.resolve(record.ownerBinding);
+                    if (!pointeeOwner) continue;
+                    lanner::sema::BorrowCfgEvent event;
+                    event.kind = lanner::sema::BorrowCfgEventKind::ExclusiveAccess;
+                    event.ownerBindingId = pointeeOwner->bindingId;
+                    event.ownerName = pointeeOwner->name;
+                    event.place = record.place;
+                    event.throughBorrowerTokenId = record.borrowerTokenId;
+                    event.line = stmt->line;
+                    event.sourceExpression = stmt->assignValue.get();
+                    recordBorrowEvent(std::move(event));
+                }
+            }
+            // A plain `name = value` that writes an owner's storage directly needs the same exclusive-access
+            // check as any other lvalue. Writing through a reference binding (assignmentThroughReference) writes
+            // the borrowed pointee, and that conflict is checked at the borrow itself.
+            if (!targetExpr && existing && !assignmentThroughReference && !isView(existing->type)) {
+                recordBorrowAccess(existing, lanner::sema::BorrowCfgEventKind::Rebind,
+                                   nullptr, existing->name);
+                // Shared borrows (&T, View) observe the same storage, so a whole-value rebind is safe while
+                // they are live. Only an exclusive borrow (&mut, EditView) excludes every other access.
+                if (existing->memory.hasExclusiveBorrow()) {
+                    throw std::runtime_error("cannot modify '" + stmt->assignTarget + "' at line " +
+                                             std::to_string(stmt->line) + " while it is mutably borrowed");
+                }
+            }
+
             std::unique_ptr<TypeNode> rhs;
             if (stmt->declaredType) {
                 validateType(stmt->declaredType.get(), stmt->line);
@@ -2892,6 +4678,7 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
             } else if (targetType) {
                 rhs = checkExpr(stmt->assignValue.get(), targetType.get());
             } else if (existing) {
+                teachLiteralDefault(stmt->assignTarget, existing->type, stmt->assignValue.get());
                 rhs = checkExpr(stmt->assignValue.get(), existing->type);
             } else {
                 rhs = inferExprType(stmt->assignValue.get());
@@ -2906,17 +4693,50 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                 // identifier into the destination slot. The destination expression
                 // itself is not a local binding, but the source still must be marked moved.
                 rejectBorrowedOwnerProjection(stmt->assignValue.get(), rhs.get(), "assignment");
+                rejectStaticMove(stmt->assignValue.get());
                 if (stmt->assignValue->kind == ExprKind::Identifier &&
                     !rhs->isReference && !isView(rhs.get()) && !isCopyType(rhs.get())) {
                     if (auto* source = symbols.resolve(stmt->assignValue->strValue)) {
                         rejectMoveWhileBorrowed(source, stmt->assignValue.get(), "assignment");
-                        source->memory.markMoved();
+                        markOwnershipMoved(source, stmt->assignValue.get());
                     }
                 }
                 const std::string destinationRoot = borrowRoot(stmt->expr.get());
                 if (!destinationRoot.empty()) {
                     if (auto* destination = symbols.resolve(destinationRoot)) {
-                        mergeNestedOrigins(destination->type, rhs.get());
+                        if (const auto destinationDepth = scopeDepthOfBinding(destination)) {
+                            rejectScopedBorrowEscape(rhs.get(), *destinationDepth, stmt->assignValue.get(), "field assignment");
+                        }
+                        const std::string destinationPlace = borrowPlace(stmt->expr.get());
+                        const std::string rootPrefix = destination->name + ".";
+                        if (destination->type && destinationPlace.compare(0, rootPrefix.size(), rootPrefix) == 0 &&
+                            destinationPlace.find('[') == std::string::npos &&
+                            destinationPlace.find(':') == std::string::npos) {
+                            replaceNestedOriginsAtProjection(destination->type,
+                                destinationPlace.substr(rootPrefix.size()), rhs.get());
+                        } else {
+                            mergeNestedOrigins(destination->type, rhs.get());
+                        }
+                        if (destination->type && !destination->type->isReference &&
+                            !isView(destination->type) && stmt->expr->kind == ExprKind::FieldAccess) {
+                            const auto destinationPath = namedOwnershipPath(destination, stmt->expr.get());
+                            if (destinationPath && !destinationPath->empty()) {
+                                lanner::memory::OwnershipState ancestorState =
+                                    lanner::memory::OwnershipState::Live;
+                                if (!lanner::sema::initializeOwnershipPlace(
+                                        immediateOwnershipPlaces, destination->bindingId,
+                                        *destinationPath, &ancestorState)) {
+                                    error(stmt->expr.get(), "cannot assign into a field of a moved value");
+                                }
+                                recordOwnershipEvent(destination, OwnershipTraceKind::Initialize,
+                                                     stmt->line, stmt->expr.get());
+                                // The projection expression identifies the place, but
+                                // initialization occurs after RHS evaluation. Keep this
+                                // event on the statement node instead of attaching it to
+                                // the lvalue's AST traversal edge.
+                                ownershipTrace[currentOwnershipTraceStmt].back().sourceExpression = nullptr;
+                            }
+                        }
                     }
                 }
                 break;
@@ -2927,6 +4747,43 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                                          " changes type of '" + stmt->assignTarget + "'");
             }
 
+            if (assignmentThroughReference) {
+                // We can replace a whole pointee only when its stored value does
+                // not carry nested borrow tokens that this bounded analysis cannot
+                // reattach to the destination place. Owned aggregates without such
+                // origins are supported; the LLVM backend drops the previous value
+                // before storing the replacement.
+                if (targetType && (targetType->isReference || isView(targetType.get()) ||
+                                   !targetType->nestedOrigins.empty())) {
+                    throw std::runtime_error("assignment through a reference to a reference/view-bearing value is unsupported at line " +
+                                             std::to_string(stmt->line));
+                }
+                if (rhs->isReference || isView(rhs.get()) || !rhs->nestedOrigins.empty()) {
+                    throw std::runtime_error("assignment through a reference cannot store a reference/view-bearing value at line " +
+                                             std::to_string(stmt->line));
+                }
+                rejectBorrowedOwnerProjection(stmt->assignValue.get(), rhs.get(), "assignment");
+                if (stmt->assignValue->kind == ExprKind::Identifier && !isCopyType(rhs.get())) {
+                    if (auto* source = symbols.resolve(stmt->assignValue->strValue)) {
+                        rejectMoveWhileBorrowed(source, stmt->assignValue.get(), "assignment");
+                        markOwnershipMoved(source, stmt->assignValue.get());
+                    }
+                }
+                // A reference's origin identifies the storage whose contents were
+                // replaced. Preserve the new nested lifetime metadata there instead
+                // of accidentally changing the reference symbol's own type.
+                if (existing->type && existing->type->origin.valid()) {
+                    if (auto* destination = symbols.resolve(existing->type->origin.binding)) {
+                        mergeNestedOrigins(destination->type, rhs.get());
+                    }
+                }
+                break;
+            }
+
+            const std::size_t destinationDepth = existing
+                ? scopeDepthOfBinding(existing).value_or(symbols.depth() - 1)
+                : symbols.depth() - 1;
+            rejectScopedBorrowEscape(rhs.get(), destinationDepth, stmt->assignValue.get(), "assignment");
             rejectBorrowedOwnerProjection(stmt->assignValue.get(), rhs.get(), "assignment");
             if (stmt->assignValue->kind == ExprKind::Identifier && !rhs->isReference && !isView(rhs.get())) {
                 if (auto* src = symbols.resolve(stmt->assignValue->strValue)) {
@@ -2937,26 +4794,63 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                         }
                             } else if (!isCopyType(rhs.get())) {
                         rejectMoveWhileBorrowed(src, stmt->assignValue.get(), "assignment");
-                        src->memory.markMoved();
+                        markOwnershipMoved(src, stmt->assignValue.get());
                     }
                 }
             }
 
+            // An untyped binding takes the default i32. A literal that does not fit i32 must not be truncated
+            // silently, so it is rejected with the fix spelled out. `-2147483648` fits.
+            const bool untypedDefaultsToI32 = rhs->isUntypedLiteral && rhs->name == "i32" &&
+                !rhs->isArray && !rhs->isReference && !rhs->isOptional;
+            if (untypedDefaultsToI32 && stmt->assignValue) {
+                const Expr* lit = stmt->assignValue.get();
+                bool negated = false;
+                if (lit->kind == ExprKind::UnaryOp && lit->op == "-" && lit->value) {
+                    negated = true;
+                    lit = lit->value.get();
+                }
+                if (lit->kind == ExprKind::IntLit) {
+                    auto i32Type = makeType("i32");
+                    const bool fits = (negated && lit->strValue == "2147483648") || literalFits(lit, i32Type.get());
+                    if (!fits) {
+                        error(stmt->assignValue.get(), "integer literal " + lit->strValue + " does not fit i32; declare the type, for example `" +
+                              stmt->assignTarget + ": i64 = " + lit->strValue + "`");
+                    }
+                }
+            }
             const std::string rhsBorrowOrigin = rhs->origin.binding;
+            // A binding's type is a real type from here on: a literal-derived
+            // i32/f64 default must not keep its contextual-conversion marker.
+            const bool defaultedIntLiteral = rhs->isUntypedLiteral && rhs->name == "i32" &&
+                !rhs->isArray && !rhs->isReference && !rhs->isOptional;
+            rhs->isUntypedLiteral = false;
             typePool.push_back(std::move(rhs));
             Symbol sym;
             sym.name = stmt->assignTarget;
             sym.type = typePool.back().get();
             sym.declaredLine = stmt->line;
             sym.isConst = stmt->kind == StmtKind::ConstAssign;
+            sym.literalDefault = defaultedIntLiteral;
 
             bool transferredBorrow = false;
+            std::vector<lanner::memory::BorrowRecord> transferredBorrowRecords;
             Symbol* sourceSymbol = nullptr;
             if (stmt->assignValue->kind == ExprKind::Identifier) sourceSymbol = symbols.resolve(stmt->assignValue->strValue);
-            if (sourceSymbol && !isCopyType(sym.type) && sourceSymbol->memory.borrow) {
+            rejectStaticMove(stmt->assignValue.get());
+            if (sourceSymbol && !isCopyType(sym.type) &&
+                (sourceSymbol->memory.borrow || !sourceSymbol->memory.alternateBorrows.empty())) {
+                if (sourceSymbol->memory.borrow) {
+                    transferredBorrowRecords.push_back(*sourceSymbol->memory.borrow);
+                }
+                transferredBorrowRecords.insert(transferredBorrowRecords.end(),
+                    sourceSymbol->memory.alternateBorrows.begin(),
+                    sourceSymbol->memory.alternateBorrows.end());
                 sym.memory.borrow = sourceSymbol->memory.borrow;
+                sym.memory.alternateBorrows = sourceSymbol->memory.alternateBorrows;
                 sourceSymbol->memory.borrow.reset();
-                sourceSymbol->memory.markMoved();
+                sourceSymbol->memory.alternateBorrows.clear();
+                markOwnershipMoved(sourceSymbol, stmt->assignValue.get());
                 transferredBorrow = true;
             }
 
@@ -2969,28 +4863,80 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                     lanner::memory::StorageOriginKind::Local, stmt->assignTarget};
             }
 
+            Symbol* destinationSymbol = nullptr;
             if (existing) {
-                // Replacing an existing binding ends its previous borrow token first.
-                releaseBorrow(existing);
+                // This is a whole-binding assignment (not a pointee write). It
+                // reinitializes Moved/MaybeMoved locals only after the RHS has been
+                // validated against the binding's established type. Runtime drop
+                // flags decide whether an old value still exists on the executed
+                // path, while this semantic state makes the new value Live.
+                releaseBorrow(existing, lanner::sema::BorrowEndReason::Rebind);
                 existing->type = sym.type;
-                existing->memory.markLive();
+                markOwnershipLive(existing, stmt->line);
                 existing->memory.borrow = sym.memory.borrow;
+                existing->memory.alternateBorrows = sym.memory.alternateBorrows;
                 existing->isConst = sym.isConst;
+                destinationSymbol = existing;
             } else {
                 symbols.declare(stmt->assignTarget, sym);
+                destinationSymbol = symbols.currentScope()->resolveLocal(stmt->assignTarget);
+                if (destinationSymbol) {
+                    trackOwnershipBinding(destinationSymbol);
+                    recordOwnershipEvent(destinationSymbol, OwnershipTraceKind::Initialize, stmt->line);
+                }
+            }
+
+            if (transferredBorrow && destinationSymbol) {
+                // Token identity stays stable across a move, but its current
+                // holder changes. The CFG uses this Transfer event to make an
+                // End from the old lexical scope a no-op only on the path where
+                // the token really moved outward.
+                for (auto record : transferredBorrowRecords) {
+                    const std::uint64_t from = record.holderBindingId != 0
+                        ? record.holderBindingId : (sourceSymbol ? sourceSymbol->bindingId : record.borrowerTokenId);
+                    record.holderBindingId = from;
+                    lanner::sema::BorrowCfgEvent event;
+                    event.kind = lanner::sema::BorrowCfgEventKind::Transfer;
+                    event.record = record;
+                    event.ownerBindingId = record.ownerId;
+                    event.ownerName = record.ownerBinding;
+                    event.place = record.place;
+                    event.transferFromBindingId = from;
+                    event.transferToBindingId = destinationSymbol->bindingId;
+                    event.line = stmt->line;
+                    recordBorrowEvent(std::move(event));
+                }
+                const auto rehome = [&](std::optional<lanner::memory::BorrowRecord>& record) {
+                    if (record) record->holderBindingId = destinationSymbol->bindingId;
+                };
+                rehome(destinationSymbol->memory.borrow);
+                for (auto& record : destinationSymbol->memory.alternateBorrows) {
+                    record.holderBindingId = destinationSymbol->bindingId;
+                }
             }
 
             const bool rhsIsBorrow = typePool.back()->isReference || isView(typePool.back().get());
             if (!rhsBorrowOrigin.empty() && rhsIsBorrow && !transferredBorrow) {
                 const auto ownerName = rhsBorrowOrigin;
                 if (auto* owner = symbols.resolve(ownerName)) {
-                    auto record = registerBorrow(owner, typePool.back().get(), ownerName, borrowPlace(stmt->assignValue.get()));
-                    if (existing) {
-                        existing->memory.borrow = record;
-                    } else if (auto* inserted = symbols.currentScope()->resolveLocal(stmt->assignTarget)) {
-                        inserted->memory.borrow = record;
+                    Symbol* borrower = existing ? existing : symbols.currentScope()->resolveLocal(stmt->assignTarget);
+                    // The place of `&mut p.x` is the operand `p.x`. A unary `&` expression has no place of its own,
+                    // so using the expression directly would record the whole owner and lose field disjointness.
+                    const Expr* borrowedExpr = stmt->assignValue.get();
+                    if (borrowedExpr && borrowedExpr->kind == ExprKind::UnaryOp && borrowedExpr->value) {
+                        borrowedExpr = borrowedExpr->value.get();
+                    }
+                    auto record = registerBorrow(owner, typePool.back().get(), ownerName,
+                                                 borrowPlace(borrowedExpr),
+                                                 borrower ? borrower->bindingId : 0);
+                    if (borrower) {
+                        borrower->memory.borrow = record;
+                        borrower->memory.alternateBorrows.clear();
                     }
                 }
+            } else if (destinationSymbol && !rhsIsBorrow && !transferredBorrow &&
+                       !typePool.back()->nestedOrigins.empty()) {
+                registerAggregateBorrowOrigins(destinationSymbol, typePool.back().get());
             }
             break;
         }
@@ -3005,12 +4951,12 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                 if (stmt->expr->kind == ExprKind::Identifier && !returned->isReference && !isView(returned.get()) && !isCopyType(returned.get())) {
                     if (auto* source = symbols.resolve(stmt->expr->strValue)) {
                         rejectMoveWhileBorrowed(source, stmt->expr.get(), "return");
-                        source->memory.markMoved();
+                        markOwnershipMoved(source, stmt->expr.get());
                     }
                 }
                 if (hasShortLivedNestedOrigin(returned.get())) {
-                    throw std::runtime_error("cannot return value containing " + shortLivedOriginDescription(returned.get()) +
-                                             " from function at line " + std::to_string(stmt->line));
+                    throw std::runtime_error("can't return a reference to " + shortLivedOriginDescription(returned.get()) +
+                                             ": it is gone when the function returns (line " + std::to_string(stmt->line) + "). Return the value itself instead.");
                 }
                 if (returned->isArray && returned->origin.kind == lanner::memory::StorageOriginKind::Arena) {
                     throw std::runtime_error("cannot return an arena-backed array from function at line " +
@@ -3034,51 +4980,92 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                         const bool externalOwner = owner && owner->isParameter && owner->type &&
                             (owner->type->isReference || isView(owner->type));
                         if (!externalOwner) {
-                            throw std::runtime_error("cannot return a borrow tied to local/owned value '" + returnOwner + "' at line " +
-                                                     std::to_string(stmt->line));
+                            throw std::runtime_error("can't return a reference to the local variable '" + returnOwner + "': it is gone when the function returns (line " +
+                                                     std::to_string(stmt->line) + "). Return the value itself instead.");
                         }
                         if (currentFunctionName.size()) recordReturnedBorrow(currentFunctionName, returnOwner, stmt->expr.get());
                     }
                 }
             }
+            outcomes.returns = snapshotOwnership();
+            explicitFlow = true;
             break;
 
         case StmtKind::Continue:
         case StmtKind::Break:
             if (loopDepth == 0) throw std::runtime_error("loop control outside a loop at line " + std::to_string(stmt->line));
+            if (stmt->kind == StmtKind::Break) outcomes.breaks = snapshotOwnership();
+            else outcomes.continues = snapshotOwnership();
+            explicitFlow = true;
             break;
 
         case StmtKind::If: {
             auto condition = inferExprType(stmt->expr.get());
             if (!isBoolean(condition.get())) throw std::runtime_error("If condition must be bool at line " + std::to_string(stmt->line));
+
+            // Analyze both alternatives from the same incoming ownership AND
+            // borrow state. Borrowes created/replaced in the first branch must
+            // not leak into typechecking of the sibling branch; at the join,
+            // however, a borrow from either reachable fallthrough path remains
+            // active conservatively.
+            const auto entryState = snapshotOwnership();
+            const auto entryBorrowState = snapshotBorrowState();
+            FlowOutcomes thenFlow;
             symbols.pushScope();
             try {
-                checkBlock(stmt->body);
+                thenFlow = checkBlockFlow(stmt->body);
                 popCheckedScope();
             } catch (...) {
                 popCheckedScope();
                 throw;
             }
+            const auto thenBorrowState = snapshotBorrowState();
+
+            restoreOwnership(entryState);
+            restoreBorrowState(entryBorrowState);
+            FlowOutcomes elseFlow;
+            BorrowSnapshot elseBorrowState = entryBorrowState;
             if (!stmt->elseBody.empty()) {
                 symbols.pushScope();
                 try {
-                    checkBlock(stmt->elseBody);
+                    elseFlow = checkBlockFlow(stmt->elseBody);
                     popCheckedScope();
                 } catch (...) {
                     popCheckedScope();
                     throw;
                 }
+                elseBorrowState = snapshotBorrowState();
+            } else {
+                elseFlow.fallsThrough = true;
+                elseFlow.fallthrough = entryState; // implicit no-op else
             }
+
+            mergeFlowOutcomes(outcomes, thenFlow);
+            mergeFlowOutcomes(outcomes, elseFlow);
+            std::optional<BorrowSnapshot> fallthroughBorrows;
+            if (thenFlow.fallsThrough) fallthroughBorrows = thenBorrowState;
+            if (elseFlow.fallsThrough) {
+                if (fallthroughBorrows) {
+                    fallthroughBorrows = joinBorrowSnapshots(*fallthroughBorrows, elseBorrowState);
+                } else {
+                    fallthroughBorrows = elseBorrowState;
+                }
+            }
+            if (fallthroughBorrows) restoreBorrowState(*fallthroughBorrows);
+            explicitFlow = true;
             break;
         }
 
         case StmtKind::While: {
             auto condition = inferExprType(stmt->expr.get());
             if (!isBoolean(condition.get())) throw std::runtime_error("While condition must be bool at line " + std::to_string(stmt->line));
+            const auto entryState = snapshotOwnership();
+            const auto entryBorrowState = snapshotBorrowState();
+            FlowOutcomes bodyFlow;
             symbols.pushScope();
             ++loopDepth;
             try {
-                checkBlock(stmt->body);
+                bodyFlow = checkBlockFlow(stmt->body);
                 --loopDepth;
                 popCheckedScope();
             } catch (...) {
@@ -3086,19 +5073,49 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                 popCheckedScope();
                 throw;
             }
+            const auto bodyBorrowState = snapshotBorrowState();
+
+            // Body returns escape the loop. Break exits become post-loop
+            // fallthrough. Ordinary fallthrough and continue feed the header.
+            outcomes.returns = bodyFlow.returns;
+            std::optional<OwnershipSnapshot> backedge = bodyFlow.fallthrough;
+            if (bodyFlow.continues) {
+                if (backedge) backedge = joinOwnershipSnapshots(*backedge, *bodyFlow.continues);
+                else backedge = *bodyFlow.continues;
+            }
+
+            // Preserve the structured pass's post-loop summary for checking the
+            // immediate continuation. After the function is typed, the whole-body
+            // CFG solver iterates this loop to a true ownership fixed point and
+            // validates reads/moves on later iterations.
+            OwnershipSnapshot headerState = entryState;
+            if (backedge) headerState = joinOwnershipSnapshots(entryState, *backedge);
+
+            outcomes.fallsThrough = true;
+            outcomes.fallthrough = headerState; // condition may become false on any iteration
+            if (bodyFlow.breaks) {
+                outcomes.fallthrough = joinOwnershipSnapshots(*outcomes.fallthrough, *bodyFlow.breaks);
+            }
+            if (bodyFlow.fallsThrough || bodyFlow.breaks || bodyFlow.continues) {
+                restoreBorrowState(joinBorrowSnapshots(entryBorrowState, bodyBorrowState));
+            } else {
+                restoreBorrowState(entryBorrowState);
+            }
+            explicitFlow = true;
             break;
         }
 
         case StmtKind::For: {
+            const auto isIntLiteral = [](const Expr* e) {
+                return e && (e->kind == ExprKind::IntLit ||
+                             (e->kind == ExprKind::UnaryOp && (e->op == "-" || e->op == "+") &&
+                              e->value && e->value->kind == ExprKind::IntLit));
+            };
+
+            std::unique_ptr<TypeNode> elem;
+            std::string iterableBorrowOrigin;
             if (stmt->rangeEnd) {
-                // Lanner 3.0.0 range loop: `for i in a..b` / `for i in a..=b`.
-                // A literal bound adopts the other bound's integer type, so
-                // `for i in 0..n` with `n: usize` makes `i` a usize.
-                auto isIntLiteral = [](const Expr* e) {
-                    return e && (e->kind == ExprKind::IntLit ||
-                                 (e->kind == ExprKind::UnaryOp && (e->op == "-" || e->op == "+") &&
-                                  e->value && e->value->kind == ExprKind::IntLit));
-                };
+                // A literal bound adopts the other bound's integer type.
                 std::unique_ptr<TypeNode> startType;
                 std::unique_ptr<TypeNode> endType;
                 if (isIntLiteral(stmt->iterable.get()) && !isIntLiteral(stmt->rangeEnd.get())) {
@@ -3116,66 +5133,69 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                     throw std::runtime_error("range bounds have different integer types (" + typeToString(startType.get()) +
                                              " and " + typeToString(endType.get()) + ") at line " + std::to_string(stmt->line));
                 }
-                symbols.pushScope();
-                try {
-                    typePool.push_back(cloneType(startType.get()));
-                    Symbol loopSymbol;
-                    loopSymbol.name = stmt->loopVar;
-                    loopSymbol.type = typePool.back().get();
-                    loopSymbol.declaredLine = stmt->line;
-                    loopSymbol.isConst = true;   // the loop variable is read-only inside the body
-                    symbols.declare(stmt->loopVar, loopSymbol);
-                    ++loopDepth;
-                    checkBlock(stmt->body);
-                    --loopDepth;
-                    popCheckedScope();
-                } catch (...) {
-                    if (loopDepth > 0) --loopDepth;
-                    popCheckedScope();
-                    throw;
-                }
-                break;
-            }
-            auto iterable = inferExprType(stmt->iterable.get());
-            std::unique_ptr<TypeNode> elem;
-            if (iterable->isArray) {
-                elem = cloneType(iterable.get());
-                elem->isArray = false;
-                elem->fixedArraySize.reset();
-            } else if (isView(iterable.get())) {
-                elem = cloneType(iterable->generics[0].get());
+                elem = cloneType(startType.get());
+                elem->isUntypedLiteral = false;
             } else {
-                throw std::runtime_error("'for' iterable must be an array or View at line " + std::to_string(stmt->line));
+                auto iterable = inferExprType(stmt->iterable.get());
+                if (iterable->isArray) {
+                    elem = cloneType(iterable.get());
+                    elem->isArray = false;
+                    elem->fixedArraySize.reset();
+                } else if (isView(iterable.get())) {
+                    elem = cloneType(iterable->generics[0].get());
+                } else {
+                    throw std::runtime_error("'for' iterable must be an array or View at line " + std::to_string(stmt->line));
+                }
+                iterableBorrowOrigin = !iterable->origin.binding.empty()
+                    ? iterable->origin.binding : borrowRoot(stmt->iterable.get());
+                elem->isReference = true;
+                elem->isMutable = false;
+                if (!iterableBorrowOrigin.empty()) {
+                    if (auto* owner = symbols.resolve(iterableBorrowOrigin)) elem->origin = inferOrigin(owner, iterableBorrowOrigin);
+                }
             }
-            const std::string iterableBorrowOrigin = !iterable->origin.binding.empty()
-                ? iterable->origin.binding : borrowRoot(stmt->iterable.get());
-            elem->isReference = true;
-            elem->isMutable = false;
-            if (!iterableBorrowOrigin.empty()) {
-                if (auto* owner = symbols.resolve(iterableBorrowOrigin)) elem->origin = inferOrigin(owner, iterableBorrowOrigin);
-            }
+
+            const auto entryState = snapshotOwnership();
+            const auto entryBorrowState = snapshotBorrowState();
+            FlowOutcomes bodyFlow;
             symbols.pushScope();
             try {
                 typePool.push_back(std::move(elem));
                 Symbol loopSymbol;
                 loopSymbol.name = stmt->loopVar;
                 loopSymbol.type = typePool.back().get();
-                loopSymbol.type->origin = iterableBorrowOrigin.empty() ? lanner::memory::StorageOrigin{} :
-                    (symbols.resolve(iterableBorrowOrigin) ? inferOrigin(symbols.resolve(iterableBorrowOrigin), iterableBorrowOrigin) : lanner::memory::StorageOrigin{});
+                if (!iterableBorrowOrigin.empty() && !stmt->rangeEnd) {
+                    loopSymbol.type->origin = symbols.resolve(iterableBorrowOrigin)
+                        ? inferOrigin(symbols.resolve(iterableBorrowOrigin), iterableBorrowOrigin)
+                        : lanner::memory::StorageOrigin{};
+                }
                 loopSymbol.declaredLine = stmt->line;
                 loopSymbol.isConst = true;
                 symbols.declare(stmt->loopVar, loopSymbol);
-                // Iteration exposes element references, so the owner must remain
-                // shared-borrowed for the whole loop body. An EditView already owns
-                // an exclusive borrow of its origin, so no second borrow is created.
-                if (!iterableBorrowOrigin.empty() && !(isView(iterable.get()) && iterable->name == "EditView")) {
-                    if (auto* owner = symbols.resolve(iterableBorrowOrigin)) {
-                        auto record = registerBorrow(owner, typePool.back().get(), iterableBorrowOrigin, borrowPlace(stmt->iterable.get()));
-                        if (auto* inserted = symbols.currentScope()->resolveLocal(stmt->loopVar)) inserted->memory.borrow = record;
+                if (auto* inserted = symbols.currentScope()->resolveLocal(stmt->loopVar)) {
+                    trackOwnershipBinding(inserted);
+                    recordOwnershipEvent(inserted, OwnershipTraceKind::LoopInitialize, stmt->line);
+                }
+
+                // Iteration exposes borrowed elements, keeping the owner
+                // borrowed for the entire body. An EditView already owns an
+                // exclusive borrow of the origin, so do not create a second one.
+                if (!iterableBorrowOrigin.empty() && !stmt->rangeEnd) {
+                    auto iterable = inferExprType(stmt->iterable.get());
+                    if (!(isView(iterable.get()) && iterable->name == "EditView")) {
+                        if (auto* owner = symbols.resolve(iterableBorrowOrigin)) {
+                            if (auto* inserted = symbols.currentScope()->resolveLocal(stmt->loopVar)) {
+                                auto record = registerBorrow(owner, typePool.back().get(), iterableBorrowOrigin,
+                                                             borrowPlace(stmt->iterable.get()), inserted->bindingId);
+                                inserted->memory.borrow = record;
+                                inserted->memory.alternateBorrows.clear();
+                            }
+                        }
                     }
                 }
+
                 ++loopDepth;
-                checkBlock(stmt->body);
+                bodyFlow = checkBlockFlow(stmt->body);
                 --loopDepth;
                 popCheckedScope();
             } catch (...) {
@@ -3183,51 +5203,150 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
                 popCheckedScope();
                 throw;
             }
+            const auto bodyBorrowState = snapshotBorrowState();
+
+            outcomes.returns = bodyFlow.returns;
+            std::optional<OwnershipSnapshot> backedge = bodyFlow.fallthrough;
+            if (bodyFlow.continues) {
+                if (backedge) backedge = joinOwnershipSnapshots(*backedge, *bodyFlow.continues);
+                else backedge = *bodyFlow.continues;
+            }
+            OwnershipSnapshot headerState = entryState;
+            if (backedge) headerState = joinOwnershipSnapshots(entryState, *backedge);
+
+            // Both range and collection loops may execute zero times. Breaks
+            // are additional exits; continue is consumed into the backedge.
+            outcomes.fallsThrough = true;
+            outcomes.fallthrough = headerState;
+            if (bodyFlow.breaks) {
+                outcomes.fallthrough = joinOwnershipSnapshots(*outcomes.fallthrough, *bodyFlow.breaks);
+            }
+            if (bodyFlow.fallsThrough || bodyFlow.breaks || bodyFlow.continues) {
+                restoreBorrowState(joinBorrowSnapshots(entryBorrowState, bodyBorrowState));
+            } else {
+                restoreBorrowState(entryBorrowState);
+            }
+            explicitFlow = true;
             break;
         }
 
         case StmtKind::Guard: {
             auto condition = inferExprType(stmt->guardCondition.get());
             if (!isBoolean(condition.get())) throw std::runtime_error("Guard condition must be bool at line " + std::to_string(stmt->line));
+            const auto guardEntryState = snapshotOwnership();
+            const auto guardEntryBorrowState = snapshotBorrowState();
+            FlowOutcomes guardFlow;
             symbols.pushScope();
             try {
                 if (stmt->guardCondition->kind == ExprKind::IsMatch) {
-                    auto result = inferExprType(stmt->guardCondition->left.get());
-                    const std::size_t idx = stmt->guardCondition->matchKind == "Ok" ? 0 : 1;
-                    auto bindingType = cloneType(result->generics[idx].get());
+                    const Expr* subjectExpr = stmt->guardCondition->left.get();
+                    auto subjectType = inferExprType(subjectExpr);
+                    const bool optionalMatch = stmt->guardCondition->matchKind == "Some";
+                    std::unique_ptr<TypeNode> bindingType;
+                    if (optionalMatch) {
+                        if (!subjectType->isOptional) error(stmt->guardCondition.get(), "'is Some' requires an Optional value");
+                        bindingType = cloneType(subjectType.get());
+                        bindingType->isOptional = false;
+                    } else {
+                        if (!isResult(subjectType.get())) error(stmt->guardCondition.get(), "'is Ok/Err' requires a Result value");
+                        const std::size_t idx = stmt->guardCondition->matchKind == "Ok" ? 0 : 1;
+                        bindingType = cloneType(subjectType->generics[idx].get());
+                    }
+
                     Symbol binding;
                     binding.name = stmt->guardCondition->bindingName;
                     binding.declaredLine = stmt->line;
                     binding.isConst = true;
 
-                    // Non-copy payloads are borrowed from the matched Result rather than
-                    // copied out. This keeps `Result[[]T, E]` and similar values from
-                    // creating two owners of the same storage. Copyable payloads remain
-                    // ordinary values.
-                    if (!isCopyType(bindingType.get())) {
-                        const std::string ownerName = borrowRoot(stmt->guardCondition->left.get());
+                    if (stmt->takesPayload) {
+                        // An explicit `take` may consume only a named local owner. The
+                        // whole sum value is invalidated on the matching path, so the
+                        // payload can become the unique owner without aliasing the source.
+                        if (!subjectExpr || subjectExpr->kind != ExprKind::Identifier) {
+                            error(stmt->guardCondition.get(), "take payload extraction currently requires a named local Optional/Result owner");
+                        }
+                        auto* owner = symbols.resolve(subjectExpr->strValue);
+                        if (!owner) error(subjectExpr, "take payload source must be a local owner");
+                        rejectMoveWhileBorrowed(owner, subjectExpr, "take payload extraction");
+                        if (bindingType->isReference || isView(bindingType.get()) || isExclusiveView(bindingType.get())) {
+                            error(stmt->guardCondition.get(), "take payload extraction does not yet support reference or View payloads");
+                        }
+                        // Preserve conservative nested lifetime origins from the sum
+                        // value on the extracted payload. The source type may merge
+                        // origins from both Result arms, so this deliberately errs safe.
+                        mergeNestedOrigins(bindingType.get(), subjectType.get());
+                        markOwnershipMoved(owner, subjectExpr);
+                        typePool.push_back(std::move(bindingType));
+                        binding.type = typePool.back().get();
+                        symbols.declare(binding.name, binding);
+                        if (auto* inserted = symbols.currentScope()->resolveLocal(binding.name)) {
+                            trackOwnershipBinding(inserted);
+                            recordOwnershipEvent(inserted, OwnershipTraceKind::ConditionalInitialize, stmt->line);
+                        }
+                    } else if (!isCopyType(bindingType.get())) {
+                        // Ordinary Result/Optional pattern guards borrow non-copy
+                        // payloads; they never consume the containing value.
+                        const std::string ownerName = borrowRoot(subjectExpr);
                         bindingType->isReference = true;
                         bindingType->isMutable = false;
                         if (auto* owner = symbols.resolve(ownerName)) bindingType->origin = inferOrigin(owner, ownerName);
                         typePool.push_back(std::move(bindingType));
                         binding.type = typePool.back().get();
                         symbols.declare(binding.name, binding);
+                        if (auto* inserted = symbols.currentScope()->resolveLocal(binding.name)) {
+                            trackOwnershipBinding(inserted);
+                            recordOwnershipEvent(inserted, OwnershipTraceKind::ConditionalInitialize, stmt->line);
+                        }
                         if (auto* owner = symbols.resolve(ownerName)) {
-                            auto record = registerBorrow(owner, binding.type, ownerName, borrowPlace(stmt->guardCondition->left.get()));
-                            if (auto* inserted = symbols.currentScope()->resolveLocal(binding.name)) inserted->memory.borrow = record;
+                            if (auto* inserted = symbols.currentScope()->resolveLocal(binding.name)) {
+                                auto record = registerBorrow(owner, binding.type, ownerName,
+                                                             borrowPlace(subjectExpr), inserted->bindingId);
+                                inserted->memory.borrow = record;
+                                inserted->memory.alternateBorrows.clear();
+                            }
                         }
                     } else {
                         typePool.push_back(std::move(bindingType));
                         binding.type = typePool.back().get();
                         symbols.declare(binding.name, binding);
+                        if (auto* inserted = symbols.currentScope()->resolveLocal(binding.name)) {
+                            trackOwnershipBinding(inserted);
+                            recordOwnershipEvent(inserted, OwnershipTraceKind::ConditionalInitialize, stmt->line);
+                        }
                     }
+                } else if (stmt->takesPayload) {
+                    error(stmt->guardCondition.get(), "take requires an Optional/Result tagged payload match");
                 }
-                checkStmt(stmt->guardBody.get());
+                guardFlow = checkStmtFlow(stmt->guardBody.get());
+                if (guardFlow.fallsThrough && !guardFlow.fallthrough) {
+                    guardFlow.fallthrough = snapshotOwnership();
+                }
                 popCheckedScope();
             } catch (...) {
                 popCheckedScope();
                 throw;
             }
+            const auto guardBodyBorrowState = snapshotBorrowState();
+
+            // A guard may bypass its body. Its fallthrough state therefore
+            // joins the untouched bypass with the body's fallthrough. Return,
+            // break and continue remain distinct exits for the enclosing flow.
+            outcomes.fallsThrough = true;
+            outcomes.fallthrough = guardEntryState;
+            if (guardFlow.fallthrough) {
+                outcomes.fallthrough = joinOwnershipSnapshots(*outcomes.fallthrough,
+                                                              *guardFlow.fallthrough);
+            }
+            if (guardFlow.fallsThrough) {
+                restoreBorrowState(joinBorrowSnapshots(guardEntryBorrowState,
+                                                       guardBodyBorrowState));
+            } else {
+                restoreBorrowState(guardEntryBorrowState);
+            }
+            outcomes.returns = guardFlow.returns;
+            outcomes.breaks = guardFlow.breaks;
+            outcomes.continues = guardFlow.continues;
+            explicitFlow = true;
             break;
         }
 
@@ -3243,4 +5362,11 @@ void TypeChecker::checkStmt(const Stmt* stmt) {
             break;
         }
     }
+
+    if (!explicitFlow) outcomes.fallsThrough = true;
+    if (outcomes.fallsThrough && outcomes.fallthrough) restoreOwnership(*outcomes.fallthrough);
+    else if (!outcomes.fallsThrough && outcomes.returns) restoreOwnership(*outcomes.returns);
+    else if (!outcomes.fallsThrough && outcomes.breaks) restoreOwnership(*outcomes.breaks);
+    else if (!outcomes.fallsThrough && outcomes.continues) restoreOwnership(*outcomes.continues);
+    return outcomes;
 }

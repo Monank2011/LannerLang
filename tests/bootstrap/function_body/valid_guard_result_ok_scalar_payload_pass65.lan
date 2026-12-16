@@ -1,0 +1,9 @@
+readOk() i32:
+    result: Result[i32, i32] = Ok(73)
+    result is Ok(payload) -> return payload
+    return 0
+
+main() i32:
+    if readOk() != 73:
+        return 1
+    return 0

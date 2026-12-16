@@ -1,0 +1,9 @@
+unsafe nope(p: *mut i32) i32:
+    return 42
+
+main() i32:
+    f: unsafe fn(*mut i32) i32 = nope
+    r: i32 = 0
+    unsafe:
+        r = f(null)
+    return r - 42

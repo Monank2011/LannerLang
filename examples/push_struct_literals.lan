@@ -1,0 +1,7 @@
+Item[data: []i64]
+
+main() i32:
+    items: []Item = []Item
+    items.push(Item[data: [1 as i64, 2 as i64]])
+    items.push(Item[data: [3 as i64]])
+    return (items[0].data[1] + items[1].data[0]) as i32

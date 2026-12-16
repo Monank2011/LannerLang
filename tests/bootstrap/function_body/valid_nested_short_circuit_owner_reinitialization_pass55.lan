@@ -1,0 +1,12 @@
+has_values(values: []i32) bool:
+    return values.len() > 0
+
+main() i32:
+    values: []i32 = [1]
+    other: []i32 = [2]
+    count: i32 = 0
+    while count < 2 && (has_values(values) || has_values(other)):
+        values = [count + 1]
+        other = [count + 2]
+        count = count + 1
+    return count

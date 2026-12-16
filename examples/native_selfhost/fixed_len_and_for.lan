@@ -1,0 +1,6 @@
+main() i32:
+    a: [3]i32 = [1, 2, 3]
+    total: i32 = 0
+    for x in a:
+        total += x
+    return a.len() as i32 + total

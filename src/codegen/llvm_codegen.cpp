@@ -82,6 +82,8 @@ std::unique_ptr<TypeNode> LLVMCodeGenerator::cloneType(const TypeNode* type) con
     copy->isUnsafeFunction = type->isUnsafeFunction;
     copy->origin = type->origin;
     copy->nestedOrigins = type->nestedOrigins;
+    copy->nestedOriginProjections = type->nestedOriginProjections;
+    copy->nestedOriginsProjectionComplete = type->nestedOriginsProjectionComplete;
     for (const auto& g : type->generics) copy->generics.push_back(cloneType(g.get()));
     return copy;
 }
@@ -382,6 +384,7 @@ std::string LLVMCodeGenerator::exprLLVMType(const Expr* expr) const {
             if (expr->callee->kind != ExprKind::Identifier) unsupported("only direct function calls and built-in methods are lowered", expr->line);
             const auto& builtin = expr->callee->strValue;
             if (builtin == "readFile") return "%LannerDynArray";
+            if (builtin == "parseF64") return "double";
             if (builtin == "writeStdout" || builtin == "writeRaw" || builtin == "writeIntRaw" ||
                 builtin == "writeByteRaw" || builtin == "print" || builtin == "printInt") return "void";
             if (builtin == "stringLen") return "i64";
@@ -481,7 +484,21 @@ std::string LLVMCodeGenerator::llvmFloatLiteral(const Expr* expr) const {
         unsupported("invalid floating-point literal expression", expr ? expr->line : 0);
     }
 
-    const double parsed = std::stod(expr->strValue);
+    // Out-of-range literals such as 1e999 used to escape as a bare
+    // std::stod exception ("error: stod"); diagnose them with a real
+    // source location instead. Both overflow and underflow are rejected
+    // (std::stod reports either as out_of_range), so a literal can never
+    // silently become infinity or zero.
+    double parsed = 0.0;
+    try {
+        size_t consumed = 0;
+        parsed = std::stod(expr->strValue, &consumed);
+        if (consumed != expr->strValue.size()) {
+            unsupported("invalid floating-point literal '" + expr->strValue + "'", expr->line);
+        }
+    } catch (const std::exception&) {
+        unsupported("floating-point literal '" + expr->strValue + "' is out of range", expr->line);
+    }
     const bool isF32 = expr->checkedType && expr->checkedType->name == "f32";
 
     // Emit LLVM's exact IEEE-754 legacy hexadecimal bit encoding.  This is
@@ -610,7 +627,7 @@ void LLVMCodeGenerator::emitBoundsCheck(const Expr* index, const std::string& in
     body.push_back("  " + likely + " = call i1 @llvm.expect.i1(i1 " + check + ", i1 true)");
     body.push_back("  br i1 " + likely + ", label %" + ok + ", label %" + bad);
     body.push_back(bad + ":");
-    body.push_back("  call void @llvm.trap()");
+    body.push_back("  call void @lanner_panic(ptr @.lanner.msg.bounds, i64 28)");
     body.push_back("  unreachable");
     body.push_back(ok + ":");
     (void)index;
@@ -625,7 +642,7 @@ void LLVMCodeGenerator::emitDynamicBoundsCheck(const std::string& indexI64, cons
     body.push_back("  " + likely + " = call i1 @llvm.expect.i1(i1 " + check + ", i1 true)");
     body.push_back("  br i1 " + likely + ", label %" + ok + ", label %" + bad);
     body.push_back(bad + ":");
-    body.push_back("  call void @llvm.trap()");
+    body.push_back("  call void @lanner_panic(ptr @.lanner.msg.bounds, i64 28)");
     body.push_back("  unreachable");
     body.push_back(ok + ":");
 }
@@ -659,14 +676,94 @@ std::string LLVMCodeGenerator::arenaAddressFor(const std::string& arenaName, int
     return arena->addr;
 }
 
+void LLVMCodeGenerator::initializeDropFlag(LocalBinding& local, bool active) {
+    if (!local.type || local.type->isReference || TypeChecker::isCopyType(local.type)) return;
+    local.dropFlag = newTemp("drop.flag");
+    body.push_back("  " + local.dropFlag + " = alloca i1");
+    initializeFieldDropFlags(local, local.type, "", active);
+    setDropFlag(local, active);
+}
+
+void LLVMCodeGenerator::initializeFieldDropFlags(LocalBinding& local, const TypeNode* type,
+                                                  const std::string& prefix, bool active) {
+    if (!type || type->isReference || type->isArray || type->isOptional ||
+        type->name == "Result" || TypeChecker::isCopyType(type)) return;
+    const auto structIt = structs.find(type->name);
+    if (structIt == structs.end()) return;
+
+    for (const auto& field : structIt->second->fields) {
+        const auto* fieldType = field.type.get();
+        if (!fieldType || fieldType->isReference || TypeChecker::isCopyType(fieldType)) continue;
+        const std::string path = prefix.empty() ? field.name : prefix + "." + field.name;
+        const auto flag = newTemp("drop.field.flag");
+        body.push_back("  " + flag + " = alloca i1");
+        local.fieldDropFlags[path] = flag;
+        body.push_back("  store i1 " + std::string(active ? "1" : "0") + ", ptr " + flag);
+        // Recurse only through named struct fields. Arrays and sum-type payloads
+        // remain whole-field ownership units until element/payload drop flags exist.
+        initializeFieldDropFlags(local, fieldType, path, active);
+    }
+}
+
+void LLVMCodeGenerator::setDropFlag(LocalBinding& local, bool active) {
+    if (!local.dropFlag.empty()) {
+        body.push_back("  store i1 " + std::string(active ? "1" : "0") + ", ptr " + local.dropFlag);
+    }
+    // Activating a whole binding means a complete value was initialized or
+    // replaced. All of its owning field subobjects are live again. Deactivation
+    // is intentionally root-only: cleanup must still inspect field flags after
+    // it disables the root flag, and a whole-value move makes the root inert.
+    if (active) setAllFieldDropFlags(local, true);
+}
+
+void LLVMCodeGenerator::setAllFieldDropFlags(LocalBinding& local, bool active) {
+    const auto value = std::string(active ? "1" : "0");
+    for (const auto& [projection, flag] : local.fieldDropFlags) {
+        (void)projection;
+        if (!flag.empty()) body.push_back("  store i1 " + value + ", ptr " + flag);
+    }
+}
+
+void LLVMCodeGenerator::setFieldDropFlagsUnder(LocalBinding& local, const std::string& projection,
+                                                bool active) {
+    if (projection.empty()) {
+        setAllFieldDropFlags(local, active);
+        return;
+    }
+    const std::string prefix = projection + ".";
+    const auto value = std::string(active ? "1" : "0");
+    for (const auto& [path, flag] : local.fieldDropFlags) {
+        if (path == projection || path.rfind(prefix, 0) == 0) {
+            if (!flag.empty()) body.push_back("  store i1 " + value + ", ptr " + flag);
+        }
+    }
+}
+
+void LLVMCodeGenerator::markBindingMoved(LocalBinding* local) {
+    if (!local) return;
+    local->moved = true;
+    setDropFlag(*local, false);
+    // This is a whole-binding move, not a partial move: no field subobject is
+    // left owned by the source binding. A later whole-binding reinitialization
+    // reactivates the complete projection subtree.
+    setAllFieldDropFlags(*local, false);
+}
+
 void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) {
-    if (local.moved || local.cleaned || !local.type || local.type->isReference) return;
+    if (!local.type || local.type->isReference || TypeChecker::isCopyType(local.type)) return;
+    // Drop flags are runtime state, not code-generator state. This is essential:
+    // cleanup code emitted for one arm must not suppress cleanup in a sibling arm.
+    // The flag is cleared before recursively dropping fields/payloads so every
+    // path (including assignment cleanup and loop exits) is idempotent.
+    const bool hasDropFlag = !local.dropFlag.empty();
+    if (!hasDropFlag && (local.moved || local.cleaned)) return;
 
     // Destruction is recursive because LANNER aggregates can own arrays, Results,
     // optionals, fixed arrays, and other structs. Every path ends at the same
     // textual continuation block, so subsequent cleanup remains well-formed LLVM.
-    std::function<void(const TypeNode*, const std::string&)> cleanupAt;
-    cleanupAt = [&](const TypeNode* type, const std::string& address) {
+    std::function<void(const TypeNode*, const std::string&, const std::string&, bool)> cleanupAt;
+    cleanupAt = [&](const TypeNode* type, const std::string& address,
+                    const std::string& projection, bool trackFieldFlags) {
         if (!type || type->isReference || TypeChecker::isCopyType(type)) return;
 
         if (type->isOptional) {
@@ -685,7 +782,7 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
             const auto payloadAddr = newTemp("cleanup.optional.addr");
             body.push_back("  " + payloadAddr + " = alloca " + llvmType(payloadType.get()));
             body.push_back("  store " + llvmType(payloadType.get()) + " " + payload + ", ptr " + payloadAddr);
-            cleanupAt(payloadType.get(), payloadAddr);
+            cleanupAt(payloadType.get(), payloadAddr, "", false);
             body.push_back("  br label %" + done);
             body.push_back(done + ":");
             return;
@@ -708,7 +805,7 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
             const auto okAddr = newTemp("cleanup.result.ok.addr");
             body.push_back("  " + okAddr + " = alloca " + llvmType(type->generics[0].get()));
             body.push_back("  store " + llvmType(type->generics[0].get()) + " " + okPayload + ", ptr " + okAddr);
-            cleanupAt(type->generics[0].get(), okAddr);
+            cleanupAt(type->generics[0].get(), okAddr, "", false);
             body.push_back("  br label %" + done);
 
             body.push_back(errLabel + ":");
@@ -717,7 +814,7 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
             const auto errAddr = newTemp("cleanup.result.err.addr");
             body.push_back("  " + errAddr + " = alloca " + llvmType(type->generics[1].get()));
             body.push_back("  store " + llvmType(type->generics[1].get()) + " " + errPayload + ", ptr " + errAddr);
-            cleanupAt(type->generics[1].get(), errAddr);
+            cleanupAt(type->generics[1].get(), errAddr, "", false);
             body.push_back("  br label %" + done);
             body.push_back(done + ":");
             return;
@@ -754,7 +851,7 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
                 body.push_back(element + ":");
                 const auto elemAddr = newTemp("cleanup.elem.addr");
                 body.push_back("  " + elemAddr + " = getelementptr " + llvmType(elementType.get()) + ", ptr " + data + ", i64 " + index);
-                cleanupAt(elementType.get(), elemAddr);
+                cleanupAt(elementType.get(), elemAddr, "", false);
                 const auto next = newTemp("cleanup.next");
                 body.push_back("  " + next + " = add i64 " + index + ", 1");
                 body.push_back("  store i64 " + next + ", ptr " + indexAddr);
@@ -789,7 +886,7 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
                 elementType->fixedArraySize.reset();
                 const auto elemAddr = newTemp("cleanup.fixed.elem");
                 body.push_back("  " + elemAddr + " = getelementptr " + llvmType(type) + ", ptr " + address + ", i64 0, i64 " + std::to_string(i));
-                cleanupAt(elementType.get(), elemAddr);
+                cleanupAt(elementType.get(), elemAddr, "", false);
             }
             return;
         }
@@ -799,7 +896,25 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
             for (std::size_t i = 0; i < st->fields.size(); ++i) {
                 const auto fieldAddr = newTemp("cleanup.struct.field");
                 body.push_back("  " + fieldAddr + " = getelementptr " + llvmType(type) + ", ptr " + address + ", i32 0, i32 " + std::to_string(i));
-                cleanupAt(st->fields[i].type.get(), fieldAddr);
+                const auto& field = st->fields[i];
+                const std::string childProjection = projection.empty() ? field.name : projection + "." + field.name;
+                const auto fieldFlag = trackFieldFlags ? local.fieldDropFlags.find(childProjection) : local.fieldDropFlags.end();
+                if (trackFieldFlags && fieldFlag != local.fieldDropFlags.end() && !fieldFlag->second.empty()) {
+                    const auto active = newTemp("cleanup.field.active");
+                    const auto doCleanup = newLabel("cleanup.field.run.block");
+                    const auto skipCleanup = newLabel("cleanup.field.next.block");
+                    body.push_back("  " + active + " = load i1, ptr " + fieldFlag->second);
+                    body.push_back("  br i1 " + active + ", label %" + doCleanup + ", label %" + skipCleanup);
+                    body.push_back(doCleanup + ":");
+                    // Clear before recursively destroying the field, making repeated
+                    // cleanup attempts idempotent while preserving nested field flags.
+                    body.push_back("  store i1 0, ptr " + fieldFlag->second);
+                    cleanupAt(field.type.get(), fieldAddr, childProjection, true);
+                    body.push_back("  br label %" + skipCleanup);
+                    body.push_back(skipCleanup + ":");
+                } else {
+                    cleanupAt(field.type.get(), fieldAddr, childProjection, trackFieldFlags);
+                }
             }
             return;
         }
@@ -809,7 +924,21 @@ void LLVMCodeGenerator::cleanupBinding(const std::string&, LocalBinding& local) 
         }
     };
 
-    cleanupAt(local.type, local.addr);
+    if (hasDropFlag) {
+        const auto activeValue = newTemp("drop.flag.active.value");
+        const auto activeLabel = newLabel("drop.cleanup.active");
+        const auto doneLabel = newLabel("drop.cleanup.done");
+        body.push_back("  " + activeValue + " = load i1, ptr " + local.dropFlag);
+        body.push_back("  br i1 " + activeValue + ", label %" + activeLabel + ", label %" + doneLabel);
+        body.push_back(activeLabel + ":");
+        setDropFlag(local, false);
+        cleanupAt(local.type, local.addr, "", !local.fieldDropFlags.empty());
+        body.push_back("  br label %" + doneLabel);
+        body.push_back(doneLabel + ":");
+        return;
+    }
+
+    cleanupAt(local.type, local.addr, "", !local.fieldDropFlags.empty());
     local.cleaned = true;
 }
 
@@ -834,8 +963,34 @@ void LLVMCodeGenerator::cleanupScopesFrom(std::size_t depth) {
 
 void LLVMCodeGenerator::cleanupAllScopes() { cleanupScopesFrom(0); }
 
-void LLVMCodeGenerator::markMovedArgument(const Expr* arg, const TypeNode* paramType) {
-    if (!arg || arg->kind != ExprKind::Identifier || !arg->checkedType) return;
+bool LLVMCodeGenerator::collectNamedFieldPlace(const Expr* expr, std::string& root,
+                                                   std::string& projection) const {
+    if (!expr) return false;
+    if (expr->kind == ExprKind::Identifier) {
+        root = expr->strValue;
+        return true;
+    }
+    if (expr->kind != ExprKind::FieldAccess ||
+        !collectNamedFieldPlace(expr->target.get(), root, projection)) {
+        return false;
+    }
+    if (!projection.empty()) projection += ".";
+    projection += expr->field;
+    return true;
+}
+
+void LLVMCodeGenerator::markMovedPlace(const Expr* arg, const TypeNode* paramType) {
+    if (!arg || !arg->checkedType || TypeChecker::isCopyType(arg->checkedType.get())) return;
+    const auto* argumentType = arg->checkedType.get();
+    const bool isBorrowedView = !argumentType->isArray && !argumentType->isReference &&
+        !argumentType->isOptional &&
+        (argumentType->name == "View" || argumentType->name == "EditView") &&
+        argumentType->generics.size() == 1;
+    // A slice expression used to construct a View/EditView denotes a borrow of
+    // existing storage, not an owning element transfer. The dynamic-projection
+    // guard below applies only to owning values; treating a view as an owning
+    // indexed move rejected valid view setup before cleanup could be tested.
+    if (argumentType->isReference || isBorrowedView) return;
     // Passing an identifier into a &T/&mut T (or View/EditView) parameter borrows
     // it for the call only — ownership stays with the caller, so the caller's
     // local must NOT be flagged as moved just because it was named as an argument.
@@ -849,9 +1004,41 @@ void LLVMCodeGenerator::markMovedArgument(const Expr* arg, const TypeNode* param
                                  paramType->generics.size() == 1;
         if (paramType->isReference || isViewType) return;
     }
-    auto* local = lookupLocal(arg->strValue);
-    if (!local) return;
-    if (!TypeChecker::isCopyType(arg->checkedType.get())) local->moved = true;
+    // Dynamic indexed/sliced ownership is deliberately not approximated with a
+    // whole-root flag: doing so would leak siblings, while leaving the root live
+    // would double-destroy the transferred element. The frontend currently rejects
+    // these moves; keep the backend fail-closed if that contract ever regresses.
+    std::function<bool(const Expr*)> hasDynamicProjection = [&](const Expr* expr) {
+        if (!expr) return false;
+        if (expr->kind == ExprKind::Index || expr->kind == ExprKind::Slice) return true;
+        if (expr->kind == ExprKind::FieldAccess) return hasDynamicProjection(expr->target.get());
+        return false;
+    };
+    if (hasDynamicProjection(arg)) {
+        unsupported("owning indexed/sliced moves require per-element runtime drop flags", arg->line);
+    }
+
+    std::string root;
+    std::string projection;
+    if (!collectNamedFieldPlace(arg, root, projection)) return;
+    auto* local = lookupLocal(root);
+    if (!local) return; // Static/global storage has no local cleanup flags.
+    if (projection.empty()) {
+        markBindingMoved(local);
+        return;
+    }
+    if (local->type && local->type->isReference) {
+        unsupported("moving an owning field through a reference requires origin-aware runtime drop flags", arg->line);
+    }
+    const auto flag = local->fieldDropFlags.find(projection);
+    if (flag == local->fieldDropFlags.end() || flag->second.empty()) {
+        unsupported("missing runtime drop flag for owning field projection '" + root + "." + projection + "'", arg->line);
+    }
+    // A projected move consumes only this subobject and its nested owning
+    // subtree. The root and disjoint siblings stay live. This lowering is ready
+    // for the future semantic gate, but source-level projected moves are still
+    // rejected by both frontends until the control-flow/sanitizer matrix passes.
+    setFieldDropFlagsUnder(*local, projection, false);
 }
 
 std::string LLVMCodeGenerator::emitArenaCreate(const Expr* expr) {
@@ -876,6 +1063,46 @@ std::string LLVMCodeGenerator::emitArenaCreate(const Expr* expr) {
     body.push_back("  " + a2 + " = insertvalue %LannerArena " + a1 + ", ptr null, 1");
     body.push_back("  " + init + " = insertvalue %LannerArena " + a2 + ", i64 0, 2");
     return init;
+}
+
+// Lanner 4.0.0: `xs.pop()` removes and returns the last element of a dynamic array of copy
+// elements. An empty array traps through the same bounds check as an out-of-range index.
+std::string LLVMCodeGenerator::emitDynamicArrayPop(const Expr* target, int line) {
+    const auto* checkedTarget = target ? target->checkedType.get() : nullptr;
+    if (!checkedTarget) unsupported("pop target has no type annotation", line);
+    auto targetType = cloneType(checkedTarget);
+    if (targetType->isReference) targetType->isReference = false;
+    if (!targetType->isArray || targetType->fixedArraySize) unsupported("pop target is not a dynamic array", line);
+
+    std::string targetAddr;
+    if (checkedTarget->isReference) targetAddr = emitExpr(target);
+    else targetAddr = emitLValueAddress(target);
+
+    auto elem = cloneType(targetType.get());
+    elem->isArray = false;
+    elem->fixedArraySize.reset();
+    elem->origin = {};
+    elem->isReference = false;
+    elem->isMutable = false;
+    const auto elemType = llvmType(elem.get());
+
+    const auto dataAddr = newTemp("pop.data.addr");
+    const auto lenAddr = newTemp("pop.len.addr");
+    body.push_back("  " + dataAddr + " = getelementptr inbounds %LannerDynArray, ptr " + targetAddr + ", i32 0, i32 0");
+    body.push_back("  " + lenAddr + " = getelementptr inbounds %LannerDynArray, ptr " + targetAddr + ", i32 0, i32 1");
+    const auto len = newTemp("pop.len");
+    body.push_back("  " + len + " = load i64, ptr " + lenAddr);
+    const auto last = newTemp("pop.last");
+    body.push_back("  " + last + " = sub i64 " + len + ", 1");
+    emitDynamicBoundsCheck(last, len);   // len == 0 wraps `last` to UINT64_MAX and traps
+    body.push_back("  store i64 " + last + ", ptr " + lenAddr);
+    const auto data = newTemp("pop.data");
+    body.push_back("  " + data + " = load ptr, ptr " + dataAddr);
+    const auto elemPtr = newTemp("pop.elem.addr");
+    body.push_back("  " + elemPtr + " = getelementptr inbounds " + elemType + ", ptr " + data + ", i64 " + last);
+    const auto value = newTemp("pop.value");
+    body.push_back("  " + value + " = load " + elemType + ", ptr " + elemPtr);
+    return value;
 }
 
 std::string LLVMCodeGenerator::emitDynamicArrayPush(const Expr* target, const Expr* value, int line) {
@@ -925,7 +1152,7 @@ std::string LLVMCodeGenerator::emitDynamicArrayPush(const Expr* target, const Ex
     const auto grow = newLabel("array.grow");
     const auto write = newLabel("array.write");
     const auto fast = newLabel("array.fast");
-    // Lanner 3.0.0: the cold growth path (capacity doubling, overflow checks, arena or
+    // Lanner 4.0.0: the cold growth path (capacity doubling, overflow checks, arena or
     // realloc allocation, copy) lives in one shared `cold noinline` helper instead of
     // being duplicated at every push site. Hot loops shrink dramatically, which helps
     // register allocation, instruction-cache use, and compile time.
@@ -1285,7 +1512,7 @@ std::string LLVMCodeGenerator::emitDynamicArrayLiteral(const Expr* expr, const s
         const auto address = newTemp("literal.elem.addr");
         body.push_back("  " + address + " = getelementptr inbounds " + elemType + ", ptr " + data + ", i64 " + std::to_string(i));
         body.push_back("  store " + elemType + " " + value + ", ptr " + address);
-        markMovedArgument(expr->args[i].get(), nullptr);
+        markMovedPlace(expr->args[i].get(), nullptr);
     }
 
     const auto a0 = newTemp("literal.a0");
@@ -1368,7 +1595,12 @@ std::string LLVMCodeGenerator::emitLValueAddress(const Expr* expr) {
             }
         }
 
-        const auto* targetType = expr->target->checkedType.get();
+        const TypeNode* targetType = expr->target->checkedType.get();
+        if (!targetType && expr->target->kind == ExprKind::Identifier) {
+            // A static is typed by its declaration; its identifier in an expression carries no checked type.
+            auto staticIt = statics.find(expr->target->strValue);
+            if (staticIt != statics.end()) targetType = staticIt->second->type.get();
+        }
         if (!targetType) unsupported("field assignment target has no type annotation", expr->line);
         const auto* field = findStructField(targetType, expr->field);
         if (!field) unsupported("unknown struct field '" + expr->field + "'", expr->line);
@@ -2421,6 +2653,20 @@ std::string LLVMCodeGenerator::emitBuiltinCall(const Expr* expr) {
         if(name=="asm") { body.push_back("  "+call); return {}; }
         auto r=newTemp("asm"); body.push_back("  "+r+" = "+call); return r;
     }
+    if (name == "parseF64") {
+        const auto* bytesType = expr->args[0]->checkedType.get();
+        if (!bytesType) unsupported("parseF64 argument has no type annotation", expr->line);
+        const auto header = bytesType->isReference ? emitExpr(expr->args[0].get()) : emitLValueAddress(expr->args[0].get());
+        const auto dataAddr = newTemp("parsef64.data.addr");
+        body.push_back("  " + dataAddr + " = getelementptr inbounds %LannerDynArray, ptr " + header + ", i32 0, i32 0");
+        const auto data = newTemp("parsef64.data");
+        body.push_back("  " + data + " = load ptr, ptr " + dataAddr);
+        const auto start = emitExpr(expr->args[1].get());
+        const auto length = emitExpr(expr->args[2].get());
+        const auto result = newTemp("parsef64");
+        body.push_back("  " + result + " = call double @__lanner_parse_f64_range(ptr " + data + ", i64 " + start + ", i64 " + length + ")");
+        return result;
+    }
     if (name == "readFile") {
         const auto path = emitExpr(expr->args[0].get());
         const auto result = newTemp("readfile");
@@ -2513,6 +2759,14 @@ std::string LLVMCodeGenerator::emitImplicitOptionalWrap(const Expr* expr) {
 
 std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
     if (!expr) unsupported("null expression", 0);
+    // Expression emission recurses once per AST node; a pathologically nested
+    // expression would otherwise overflow the C++ stack. The parser already
+    // rejects nesting above Parser::kMaxExprDepth, so this is defense in depth
+    // for any AST that reaches codegen without that check.
+    if (++emitExprDepth > 4096) {
+        unsupported("expression nesting is too deep during code generation", expr->line);
+    }
+    struct DepthRollback { int& d; ~DepthRollback() { --d; } } rollback{emitExprDepth};
     if (expr->implicitOptionalWrap) return emitImplicitOptionalWrap(expr);
 
     switch (expr->kind) {
@@ -2540,9 +2794,8 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
             const auto resultType = llvmType(expr->checkedType.get());
             const bool isOk = expr->kind == ExprKind::OkLit;
             const auto payload = emitExpr(expr->value.get());
-            if (expr->value->kind == ExprKind::Identifier &&
-                !TypeChecker::isCopyType(expr->checkedType->generics[isOk ? 0 : 1].get())) {
-                if (auto* source = lookupLocal(expr->value->strValue)) source->moved = true;
+            if (!TypeChecker::isCopyType(expr->checkedType->generics[isOk ? 0 : 1].get())) {
+                markMovedPlace(expr->value.get(), nullptr);
             }
             const auto tagged = newTemp(isOk ? "result.ok.tag" : "result.err.tag");
             const auto completed = newTemp(isOk ? "result.ok" : "result.err");
@@ -2595,13 +2848,18 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
         }
 
         case ExprKind::IsMatch: {
-            if (!expr->left || !expr->left->checkedType || expr->left->checkedType->name != "Result") {
-                unsupported("Result match has no Result operand", expr->line);
+            if (!expr->left || !expr->left->checkedType) unsupported("tag match has no typed operand", expr->line);
+            const auto* subjectType = expr->left->checkedType.get();
+            const bool optionalMatch = expr->matchKind == "Some";
+            if (optionalMatch != subjectType->isOptional) {
+                if (optionalMatch) unsupported("Some match has no Optional operand", expr->line);
+                if (subjectType->name != "Result") unsupported("Ok/Err match has no Result operand", expr->line);
             }
             const auto resultValue = emitExpr(expr->left.get());
-            const auto tag = newTemp("result.tag");
-            body.push_back("  " + tag + " = extractvalue " + llvmType(expr->left->checkedType.get()) + " " + resultValue + ", 0");
-            return expr->matchKind == "Ok" ? tag : [&]() {
+            const auto tag = newTemp(optionalMatch ? "optional.tag" : "result.tag");
+            body.push_back("  " + tag + " = extractvalue " + llvmType(subjectType) + " " + resultValue + ", 0");
+            const bool positiveMatch = optionalMatch || expr->matchKind == "Ok";
+            return positiveMatch ? tag : [&]() {
                 const auto inverted = newTemp("result.not");
                 body.push_back("  " + inverted + " = xor i1 " + tag + ", true");
                 return inverted;
@@ -2739,11 +2997,23 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                     return result;
                 }
                 if (op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") {
-                    const std::string pred = op == "==" ? "oeq" : op == "!=" ? "one" : op == "<" ? "olt" :
+                    const std::string pred = op == "==" ? "oeq" : op == "!=" ? "une" : op == "<" ? "olt" :
                                              op == ">" ? "ogt" : op == "<=" ? "ole" : "oge";
                     body.push_back("  " + result + " = fcmp " + pred + " " + type + " " + lhs + ", " + rhs);
                     return result;
                 }
+            }
+
+            // Lanner strings are C-string pointers in this backend. == and != must compare contents:
+            // comparing addresses only matched identical literals that the assembler had merged.
+            const auto* leftStrType = expr->left->checkedType.get();
+            const auto* rightStrType = expr->right->checkedType.get();
+            auto isPlainString = [](const auto* t) { return t && t->name == "string" && !t->isArray && !t->isReference && !t->isOptional; };
+            if ((op == "==" || op == "!=") && isPlainString(leftStrType) && isPlainString(rightStrType)) {
+                auto eqTemp = newTemp("str.eq");
+                body.push_back("  " + eqTemp + " = call i32 @__lanner_string_equals(ptr " + lhs + ", ptr " + rhs + ")");
+                body.push_back("  " + result + " = icmp " + std::string(op == "==" ? "ne" : "eq") + " i32 " + eqTemp + ", 0");
+                return result;
             }
 
             if (type == "ptr" && (op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=")) {
@@ -2766,6 +3036,58 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                 else if (op == "<<") ir = "shl";
                 else if (op == ">>") ir = unsignedOp ? "lshr" : "ashr";
                 if (!ir.empty()) {
+                    if (op == "/" || op == "%") {
+                        // Division by zero and signed MIN / -1 are undefined in LLVM. Trap with a defined error instead.
+                        const auto okLabel = newLabel("div.ok");
+                        const auto badLabel = newLabel("div.trap");
+                        const auto nonzero = newTemp("div.nonzero");
+                        body.push_back("  " + nonzero + " = icmp ne " + type + " " + rhs + ", 0");
+                        std::string guard = nonzero;
+                        if (!unsignedOp) {
+                            const auto bits = std::stoi(type.substr(1));
+                            const auto intMin = "-" + std::to_string(1ULL << (bits - 1));
+                            const auto isMin = newTemp("div.ismin");
+                            const auto isNegOne = newTemp("div.isneg1");
+                            const auto overflow = newTemp("div.overflow");
+                            const auto noOverflow = newTemp("div.nooverflow");
+                            const auto good = newTemp("div.good");
+                            body.push_back("  " + isMin + " = icmp eq " + type + " " + lhs + ", " + intMin);
+                            body.push_back("  " + isNegOne + " = icmp eq " + type + " " + rhs + ", -1");
+                            body.push_back("  " + overflow + " = and i1 " + isMin + ", " + isNegOne);
+                            body.push_back("  " + noOverflow + " = xor i1 " + overflow + ", true");
+                            body.push_back("  " + good + " = and i1 " + nonzero + ", " + noOverflow);
+                            guard = good;
+                        }
+                        body.push_back("  br i1 " + guard + ", label %" + okLabel + ", label %" + badLabel);
+                        body.push_back(badLabel + ":");
+                        body.push_back("  call void @lanner_panic(ptr @.lanner.msg.div, i64 71)");
+                        body.push_back("  unreachable");
+                        body.push_back(okLabel + ":");
+                    }
+                    if (op == "<<" || op == ">>") {
+                        // A shift count >= bit width is undefined/poison in LLVM (and UB in C).
+                        // A memory-safe language must not silently produce garbage: trap with a
+                        // defined runtime error, like division-by-zero above. Constant counts that
+                        // are provably in range skip the check entirely.
+                        const auto bits = static_cast<std::uint64_t>(std::stoi(type.substr(1)));
+                        const auto* countExpr = expr->right.get();
+                        const auto range = knownUnsignedRange(countExpr);
+                        const bool provablySafe = range && range->second < bits;
+                        if (!provablySafe) {
+                            const auto okLabel = newLabel("shift.ok");
+                            const auto badLabel = newLabel("shift.trap");
+                            const auto countI64 = normalizeIndexToI64(countExpr, rhs);
+                            const auto inRange = newTemp("shift.inrange");
+                            body.push_back("  " + inRange + " = icmp ult i64 " + countI64 + ", " + std::to_string(bits));
+                            const auto likely = newTemp("shift.likely");
+                            body.push_back("  " + likely + " = call i1 @llvm.expect.i1(i1 " + inRange + ", i1 true)");
+                            body.push_back("  br i1 " + likely + ", label %" + okLabel + ", label %" + badLabel);
+                            body.push_back(badLabel + ":");
+                            body.push_back("  call void @lanner_panic(ptr @.lanner.msg.shift, i64 46)");
+                            body.push_back("  unreachable");
+                            body.push_back(okLabel + ":");
+                        }
+                    }
                     body.push_back("  " + result + " = " + ir + " " + type + " " + lhs + ", " + rhs);
                     return result;
                 }
@@ -3080,16 +3402,27 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                     body.push_back("  " + result + " = icmp eq i64 " + length + ", 0");
                     return result;
                 }
+                if (field->field == "pop") {
+                    if (!expr->args.empty()) unsupported("pop() takes no arguments", expr->line);
+                    return emitDynamicArrayPop(field->target.get(), expr->line);
+                }
                 if (field->field == "push") {
                     if (expr->args.size() != 1) unsupported("push() takes one argument", expr->line);
-                    return emitDynamicArrayPush(field->target.get(), expr->args[0].get(), expr->line);
+                    // Pushing an owning (non-copy) value transfers it into the array element.
+                    // Emit the push first (it reads the value), then mark the value's place
+                    // moved exactly like a regular by-value call argument: without this the
+                    // source local stays live and its scope-exit destructor destroys the same
+                    // resources again (double free).
+                    const auto pushed = emitDynamicArrayPush(field->target.get(), expr->args[0].get(), expr->line);
+                    markMovedPlace(expr->args[0].get(), nullptr);
+                    return pushed;
                 }
                 unsupported("unsupported built-in method '" + field->field + "'", expr->line);
             }
 
             if (expr->callee->kind != ExprKind::Identifier) unsupported("only direct function calls are lowered", expr->line);
             const auto& directName = expr->callee->strValue;
-            if (directName == "readFile" || directName == "writeStdout" ||
+            if (directName == "readFile" || directName == "parseF64" || directName == "writeStdout" ||
                 directName == "writeRaw" || directName == "writeIntRaw" ||
                 directName == "writeByteRaw" || directName == "print" ||
                 directName == "printInt" || directName == "stringLen" ||
@@ -3129,7 +3462,7 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                 if (i) call += ", ";
                 const auto argValue = emitExpr(expr->args[i].get());
                 call += llvmType(fn->params[i].type.get()) + " " + argValue;
-                markMovedArgument(expr->args[i].get(), fn->params[i].type.get());
+                markMovedPlace(expr->args[i].get(), fn->params[i].type.get());
             }
             call += ")";
             if (ret == "void") {
@@ -3179,8 +3512,14 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                 return result;
             }
             if ((from == "float" || from == "double") && isIntegerLLVM(to)) {
+                // A raw fptosi/fptoui is poison whenever the value is NaN or out of the
+                // destination range, so optimized builds may fold it to anything. Lower every
+                // float->int cast through the saturating intrinsics instead (NaN -> 0, out of
+                // range clamps to the destination's min/max), matching Rust `as` semantics and
+                // giving the same result at every optimization level.
                 const bool signedDest = expr->castType && isSignedType(expr->castType.get());
-                body.push_back("  " + result + " = " + (signedDest ? "fptosi" : "fptoui") + " " + from + " " + value + " to " + to);
+                body.push_back("  " + result + " = call " + to + " @llvm.fpt" + (signedDest ? "osi" : "oui") +
+                               ".sat." + to + "." + from + "(" + from + " " + value + ")");
                 return result;
             }
             if (from == "i1" && isIntegerLLVM(to)) {
@@ -3213,7 +3552,7 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                 const auto elem = newTemp("array.elem");
                 body.push_back("  " + elem + " = getelementptr inbounds " + arrayType + ", ptr " + addr + ", i64 0, i64 " + std::to_string(i));
                 body.push_back("  store " + llvmType(elementType.get()) + " " + val + ", ptr " + elem);
-                markMovedArgument(expr->args[i].get(), nullptr);
+                markMovedPlace(expr->args[i].get(), nullptr);
             }
             const auto result = newTemp("array.load");
             body.push_back("  " + result + " = load " + arrayType + ", ptr " + addr);
@@ -3237,7 +3576,7 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
                 const auto fieldAddr = newTemp("struct.field.addr");
                 body.push_back("  " + fieldAddr + " = getelementptr inbounds " + structType + ", ptr " + addr + ", i32 0, i32 " + std::to_string(index));
                 body.push_back("  store " + llvmType(field->type.get()) + " " + value + ", ptr " + fieldAddr);
-                markMovedArgument(supplied.second.get(), nullptr);
+                markMovedPlace(supplied.second.get(), nullptr);
             }
             const auto result = newTemp("struct.load");
             body.push_back("  " + result + " = load " + structType + ", ptr " + addr);
@@ -3249,7 +3588,8 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
             // Lower string indexing directly to a checked i8 load instead of asking
             // emitLValueAddress() for an address in a non-lvalue aggregate.
             if (expr->target->checkedType && expr->target->checkedType->name == "string" &&
-                !expr->target->checkedType->isReference && expr->args.size() == 1) {
+                !expr->target->checkedType->isArray && !expr->target->checkedType->isReference &&
+                expr->args.size() == 1) {
                 const auto text = emitExpr(expr->target.get());
                 const auto indexValue = emitExpr(expr->args[0].get());
                 const auto indexI64 = normalizeIndexToI64(expr->args[0].get(), indexValue);
@@ -3329,7 +3669,7 @@ std::string LLVMCodeGenerator::emitExpr(const Expr* expr) {
             const auto bad = newLabel("slice.trap");
             body.push_back("  br i1 " + valid + ", label %" + ok + ", label %" + bad);
             body.push_back(bad + ":");
-            body.push_back("  call void @llvm.trap()");
+            body.push_back("  call void @lanner_panic(ptr @.lanner.msg.slice, i64 27)");
             body.push_back("  unreachable");
             body.push_back(ok + ":");
 
@@ -3393,12 +3733,54 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
         case StmtKind::Assign:
         case StmtKind::ConstAssign: {
             if (stmt->expr) {
+                // Resolve a direct named-field projection before cleanup so the old
+                // value is destroyed through that field's actual runtime flag. This
+                // avoids treating an inactive subobject as still owning bytes and
+                // lets nested cleanup use the corresponding subtree flags.
+                std::string rootName;
+                std::string projection;
+                bool hasFieldProjection = false;
+                std::function<bool(const Expr*)> collectProjection = [&](const Expr* target) -> bool {
+                    if (!target) return false;
+                    if (target->kind == ExprKind::Identifier) {
+                        rootName = target->strValue;
+                        return true;
+                    }
+                    if (target->kind != ExprKind::FieldAccess || !collectProjection(target->target.get())) return false;
+                    if (!projection.empty()) projection += ".";
+                    projection += target->field;
+                    hasFieldProjection = true;
+                    return true;
+                };
+                LocalBinding* projectionOwner = nullptr;
+                if (collectProjection(stmt->expr.get()) && hasFieldProjection) {
+                    projectionOwner = lookupLocal(rootName);
+                    if (!projectionOwner || projectionOwner->fieldDropFlags.find(projection) == projectionOwner->fieldDropFlags.end()) {
+                        projectionOwner = nullptr;
+                    }
+                }
+
                 const auto address = emitLValueAddress(stmt->expr.get());
                 const auto value = emitExpr(stmt->assignValue.get());
                 LocalBinding destination{stmt->expr->checkedType.get(), address, false, false};
+                if (projectionOwner) {
+                    const auto rootFlag = projectionOwner->fieldDropFlags.find(projection);
+                    destination.dropFlag = rootFlag->second;
+                    const std::string prefix = projection + ".";
+                    for (const auto& [path, flag] : projectionOwner->fieldDropFlags) {
+                        if (path.rfind(prefix, 0) == 0) {
+                            destination.fieldDropFlags[path.substr(prefix.size())] = flag;
+                        }
+                    }
+                }
                 cleanupBinding("assignment", destination);
                 body.push_back("  store " + exprLLVMType(stmt->assignValue.get()) + " " + value + ", ptr " + address);
-                markMovedArgument(stmt->assignValue.get(), nullptr);
+                markMovedPlace(stmt->assignValue.get(), nullptr);
+
+                // A named-field assignment reinitializes that field's drop-flag
+                // subtree without implicitly reviving unrelated sibling fields.
+                // Index/slice assignments stay at whole-container granularity.
+                if (projectionOwner) setFieldDropFlagsUnder(*projectionOwner, projection, true);
                 break;
             }
 
@@ -3430,6 +3812,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
                     if (localScopes.empty()) pushScope();
                     address = "%" + stmt->assignTarget + ".addr" + std::to_string(labelCounter++);
                     localScopes.back()[stmt->assignTarget] = LocalBinding{type, address, false, false};
+                    initializeDropFlag(localScopes.back()[stmt->assignTarget], false);
                     scopeOrder.back().push_back(stmt->assignTarget);
                     body.push_back("  " + address + " = alloca " + llvmType(type));
                 }
@@ -3443,7 +3826,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
                     type = existing->type;
                     // Assignment into an existing owning slot first destroys the old value.
                     // cleanupBinding is a no-op for copyable scalars/views.
-                    if (!existing->moved) cleanupBinding(stmt->assignTarget, *existing);
+                    cleanupBinding(stmt->assignTarget, *existing);
                 }
             }
 
@@ -3453,17 +3836,29 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
                 address = refObject;
             }
             const auto value = emitExpr(stmt->assignValue.get());
+            if (referencePointee && !TypeChecker::isCopyType(type)) {
+                // The destination address belongs to the pointee, not to the
+                // reference binding. Drop the old owning pointee value after RHS
+                // evaluation and before the store; leave the real owner's runtime
+                // drop flag active so it will later destroy the replacement exactly
+                // once. A temporary binding reuses the same recursive drop glue.
+                LocalBinding oldPointee{type, address, false, false};
+                cleanupBinding("", oldPointee);
+            }
             if (type->name == "Atomic" && type->generics.size() == 1) {
                 const int bits = (type->generics[0]->name == "usize" || type->generics[0]->name == "isize") ? pointerBits : intBits(type->generics[0]->name);
                 body.push_back("  store atomic " + llvmType(type) + " " + value + ", ptr " + address + " seq_cst, align " + std::to_string(std::max(1, bits / 8)));
             } else {
                 body.push_back("  store " + llvmType(type) + " " + value + ", ptr " + address);
             }
-            if (stmt->assignValue->kind == ExprKind::Identifier && stmt->assignValue->checkedType &&
-                !TypeChecker::isCopyType(stmt->assignValue->checkedType.get())) {
-                if (auto* source = lookupLocal(stmt->assignValue->strValue); source && source != existing) source->moved = true;
+            const bool selfWholeAssignment = stmt->assignValue->kind == ExprKind::Identifier &&
+                stmt->assignValue->strValue == stmt->assignTarget;
+            if (!selfWholeAssignment) markMovedPlace(stmt->assignValue.get(), nullptr);
+            if (auto* destination = lookupLocal(stmt->assignTarget)) {
+                destination->moved = false;
+                destination->cleaned = false;
+                setDropFlag(*destination, true);
             }
-            if (existing) existing->moved = false, existing->cleaned = false;
             break;
         }
 
@@ -3482,10 +3877,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
                 body.push_back("  ret void");
             } else {
                 const auto value = emitExpr(stmt->expr.get());
-                if (stmt->expr->kind == ExprKind::Identifier && stmt->expr->checkedType &&
-                    !TypeChecker::isCopyType(stmt->expr->checkedType.get())) {
-                    if (auto* source = lookupLocal(stmt->expr->strValue)) source->moved = true;
-                }
+                markMovedPlace(stmt->expr.get(), nullptr);
                 cleanupAllScopes();
                 body.push_back("  ret " + llvmType(currentFunction->returnType.get()) + " " + value);
             }
@@ -3499,25 +3891,31 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
             std::string condition;
             std::string resultValue;
             const Expr* resultOperand = nullptr;
-            bool isResultMatch = false;
+            bool isSumMatch = false;
+            bool isOptionalMatch = false;
             if (stmt->guardCondition && stmt->guardCondition->kind == ExprKind::IsMatch) {
                 resultOperand = stmt->guardCondition->left.get();
-                if (!resultOperand || !resultOperand->checkedType ||
-                    resultOperand->checkedType->name != "Result" || resultOperand->checkedType->generics.size() != 2) {
+                if (!resultOperand || !resultOperand->checkedType) {
+                    unsupported("guard tagged match has no complete operand type", stmt->line);
+                }
+                isOptionalMatch = stmt->guardCondition->matchKind == "Some";
+                if (isOptionalMatch) {
+                    if (!resultOperand->checkedType->isOptional) unsupported("guard Some match has no Optional type", stmt->line);
+                } else if (resultOperand->checkedType->name != "Result" || resultOperand->checkedType->generics.size() != 2) {
                     unsupported("guard Result match has no complete Result type", stmt->line);
                 }
                 resultValue = emitExpr(resultOperand);
-                const auto tag = newTemp("guard.tag");
+                const auto tag = newTemp(isOptionalMatch ? "guard.optional.tag" : "guard.result.tag");
                 body.push_back("  " + tag + " = extractvalue " + llvmType(resultOperand->checkedType.get()) + " " + resultValue + ", 0");
-                if (stmt->guardCondition->matchKind == "Ok") {
+                if (isOptionalMatch || stmt->guardCondition->matchKind == "Ok") {
                     condition = tag;
                 } else if (stmt->guardCondition->matchKind == "Err") {
                     condition = newTemp("guard.not");
                     body.push_back("  " + condition + " = xor i1 " + tag + ", true");
                 } else {
-                    unsupported("unknown Result guard match kind", stmt->line);
+                    unsupported("unknown Result/Optional guard match kind", stmt->line);
                 }
-                isResultMatch = true;
+                isSumMatch = true;
             } else {
                 condition = emitExpr(stmt->guardCondition.get());
             }
@@ -3526,39 +3924,59 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
             body.push_back(thenLabel + ":");
             pushScope();
 
-            if (isResultMatch && stmt->guardCondition->bindingName.size() > 0) {
+            if (isSumMatch && stmt->guardCondition->bindingName.size() > 0) {
                 const bool isOk = stmt->guardCondition->matchKind == "Ok";
-                const auto* payloadType = resultOperand->checkedType->generics[isOk ? 0 : 1].get();
-                const bool borrowedPayload = !TypeChecker::isCopyType(payloadType);
+                std::unique_ptr<TypeNode> optionalPayloadType;
+                const TypeNode* payloadType = nullptr;
+                if (isOptionalMatch) {
+                    optionalPayloadType = cloneType(resultOperand->checkedType.get());
+                    optionalPayloadType->isOptional = false;
+                    payloadType = optionalPayloadType.get();
+                } else {
+                    payloadType = resultOperand->checkedType->generics[isOk ? 0 : 1].get();
+                }
+                const bool borrowedPayload = !stmt->takesPayload && !TypeChecker::isCopyType(payloadType);
                 ownedLocalTypes.push_back(cloneType(payloadType));
                 auto* bindingType = ownedLocalTypes.back().get();
                 const auto address = "%" + stmt->guardCondition->bindingName + ".guard.addr" + std::to_string(labelCounter++);
+                const unsigned payloadIndex = isOptionalMatch ? 1U : (isOk ? 1U : 2U);
                 if (borrowedPayload) {
                     bindingType->isReference = true;
                     bindingType->isMutable = false;
                     const auto payloadAddr = newTemp("guard.payload.addr");
                     if (resultOperand->kind == ExprKind::Identifier) {
                         auto* owner = lookupLocal(resultOperand->strValue);
-                        if (!owner) unsupported("guard Result owner is not a local", stmt->line);
-                        const auto resultType = llvmType(resultOperand->checkedType.get());
-                        body.push_back("  " + payloadAddr + " = getelementptr inbounds " + resultType + ", ptr " + owner->addr + ", i32 0, i32 " + (isOk ? "1" : "2"));
+                        if (!owner) unsupported("guard payload owner is not a local", stmt->line);
+                        const auto sumType = llvmType(resultOperand->checkedType.get());
+                        body.push_back("  " + payloadAddr + " = getelementptr inbounds " + sumType + ", ptr " + owner->addr + ", i32 0, i32 " + std::to_string(payloadIndex));
                     } else {
-                        const auto resultAddr = newTemp("guard.result.addr");
-                        body.push_back("  " + resultAddr + " = alloca " + llvmType(resultOperand->checkedType.get()));
-                        body.push_back("  store " + llvmType(resultOperand->checkedType.get()) + " " + resultValue + ", ptr " + resultAddr);
-                        const auto resultType = llvmType(resultOperand->checkedType.get());
-                        body.push_back("  " + payloadAddr + " = getelementptr inbounds " + resultType + ", ptr " + resultAddr + ", i32 0, i32 " + (isOk ? "1" : "2"));
+                        const auto sumAddr = newTemp("guard.sum.addr");
+                        body.push_back("  " + sumAddr + " = alloca " + llvmType(resultOperand->checkedType.get()));
+                        body.push_back("  store " + llvmType(resultOperand->checkedType.get()) + " " + resultValue + ", ptr " + sumAddr);
+                        const auto sumType = llvmType(resultOperand->checkedType.get());
+                        body.push_back("  " + payloadAddr + " = getelementptr inbounds " + sumType + ", ptr " + sumAddr + ", i32 0, i32 " + std::to_string(payloadIndex));
                     }
                     body.push_back("  " + address + " = alloca ptr");
                     body.push_back("  store ptr " + payloadAddr + ", ptr " + address);
                 } else {
                     const auto payload = newTemp("guard.payload");
-                    body.push_back("  " + payload + " = extractvalue " + llvmType(resultOperand->checkedType.get()) + " " + resultValue + ", " + (isOk ? "1" : "2"));
+                    body.push_back("  " + payload + " = extractvalue " + llvmType(resultOperand->checkedType.get()) + " " + resultValue + ", " + std::to_string(payloadIndex));
                     body.push_back("  " + address + " = alloca " + llvmType(bindingType));
                     body.push_back("  store " + llvmType(bindingType) + " " + payload + ", ptr " + address);
                 }
                 localScopes.back()[stmt->guardCondition->bindingName] = LocalBinding{bindingType, address, false, false};
+                initializeDropFlag(localScopes.back()[stmt->guardCondition->bindingName], true);
                 scopeOrder.back().push_back(stmt->guardCondition->bindingName);
+
+                if (stmt->takesPayload) {
+                    if (resultOperand->kind != ExprKind::Identifier) unsupported("take payload source must be a named local", stmt->line);
+                    auto* owner = lookupLocal(resultOperand->strValue);
+                    if (!owner) unsupported("take payload source is not a local", stmt->line);
+                    // Runtime drop flags make consumption path-sensitive: the source is
+                    // disabled only in the matched block. The mismatch predecessor keeps
+                    // its original flag and therefore retains destruction responsibility.
+                    setDropFlag(*owner, false);
+                }
             }
 
             // The guard body is represented by a single Stmt node in the AST. Emit it
@@ -3645,7 +4063,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
 
         case StmtKind::For: {
             if (stmt->rangeEnd) {
-                // Lanner 3.0.0 counted loop. The bound is evaluated once; the
+                // Lanner 4.0.0 counted loop. The bound is evaluated once; the
                 // increment carries nuw/nsw because it only runs while i < end, which
                 // hands LLVM an exact trip count for unrolling/vectorization.
                 const auto* startTy = stmt->iterable->checkedType.get();
@@ -3681,6 +4099,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
                 loopType->origin = {};
                 ownedLocalTypes.push_back(std::move(loopType));
                 localScopes.back()[stmt->loopVar] = LocalBinding{ownedLocalTypes.back().get(), counterAddr, false, false};
+                initializeDropFlag(localScopes.back()[stmt->loopVar], true);
                 scopeOrder.back().push_back(stmt->loopVar);
 
                 const bool terminated = emitBlock(stmt->body);
@@ -3792,6 +4211,7 @@ void LLVMCodeGenerator::emitStmt(const Stmt* stmt) {
             body.push_back("  " + loopAddr + " = alloca ptr");
             body.push_back("  store ptr " + elemAddr + ", ptr " + loopAddr);
             localScopes.back()[stmt->loopVar] = LocalBinding{loopBindingType, loopAddr, false, false};
+            initializeDropFlag(localScopes.back()[stmt->loopVar], true);
             scopeOrder.back().push_back(stmt->loopVar);
 
             const bool terminated = emitBlock(stmt->body);
@@ -3861,21 +4281,35 @@ std::string LLVMCodeGenerator::emitStaticConstant(const Expr* expr, const TypeNo
     }
     if (expr->kind == ExprKind::UnaryOp) {
         const auto v=emitStaticConstant(expr->value.get(), type);
-        if (expr->op=="-") return "sub "+llvmType(type)+" 0, "+v;
+        if (expr->op=="-") {
+            if (llvmType(type) == "float" || llvmType(type) == "double") {
+                // LLVM has no constant FP negation, so flip the sign bit of the canonical hex encoding.
+                if (v.size() != 18 || v.compare(0, 2, "0x") != 0) unsupported("static floating-point negation needs a literal", expr->line);
+                std::uint64_t negBits = std::stoull(v.substr(2), nullptr, 16) ^ (std::uint64_t{1} << 63);
+                std::ostringstream negOut;
+                negOut << "0x" << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << negBits;
+                return negOut.str();
+            }
+            return "sub ("+llvmType(type)+" 0, "+llvmType(type)+" "+v+")";
+        }
         if (expr->op=="+") return v;
-        if (expr->op=="!") return "xor i1 "+v+", true";
-        if (expr->op=="~") return "xor "+llvmType(type)+" "+v+", -1";
+        if (expr->op=="!") return "xor (i1 "+v+", i1 true)";
+        if (expr->op=="~") return "xor ("+llvmType(type)+" "+v+", "+llvmType(type)+" -1)";
     }
     if (expr->kind == ExprKind::BinaryOp) {
         const auto l=emitStaticConstant(expr->left.get(),type); const auto r=emitStaticConstant(expr->right.get(),type);
-        if (llvmType(type)=="i1") { if(expr->op=="=="||expr->op=="!=") return "icmp "+std::string(expr->op=="=="?"eq":"ne")+" i1 "+l+", "+r; }
+        if (llvmType(type)=="i1") { if(expr->op=="=="||expr->op=="!=") return "icmp ("+std::string(expr->op=="=="?"eq":"ne")+" i1 "+l+", i1 "+r+")"; }
         const std::string ty=llvmType(type); const auto signedness=(type->name.size()&&type->name[0]=='i');
-        if (expr->op == "+") return "add " + ty + " " + l + ", " + r;
-        if (expr->op == "-") return "sub " + ty + " " + l + ", " + r;
-        if (expr->op == "*") return "mul " + ty + " " + l + ", " + r;
-        if (expr->op == "/") return std::string(signedness ? "sdiv " : "udiv ") + ty + " " + l + ", " + r;
+        // LLVM constant expressions take typed operands in parentheses: `sub (i64 0, i64 5)`.
+        // Floating-point arithmetic has no constant folding in LLVM, so reject it cleanly.
+        if (ty == "float" || ty == "double") unsupported("static floating-point arithmetic is not supported", expr->line);
+        const std::string bin = "(" + ty + " " + l + ", " + ty + " " + r + ")";
+        if (expr->op == "+") return "add " + bin;
+        if (expr->op == "-") return "sub " + bin;
+        if (expr->op == "*") return "mul " + bin;
+        if (expr->op == "/") return std::string(signedness ? "sdiv " : "udiv ") + bin;
         if (expr->op == "&" || expr->op == "|" || expr->op == "^") {
-            return std::string(expr->op == "&" ? "and " : expr->op == "|" ? "or " : "xor ") + ty + " " + l + ", " + r;
+            return std::string(expr->op == "&" ? "and " : expr->op == "|" ? "or " : "xor ") + bin;
         }
     }
     unsupported("unsupported static initializer expression", expr->line);
@@ -3922,7 +4356,7 @@ void LLVMCodeGenerator::emitFunction(const FunctionDecl& fn, std::string& out) {
     pushScope();
     const auto ret = llvmType(fn.returnType.get());
     const std::string emittedName = (fn.name == "main" && includeRuntime && !isWebTarget()) ? "lanner_user_main" : fn.name;
-    // Lanner 3.0.0: in whole-program hosted executable builds every user function is
+    // Lanner 4.0.0: in whole-program hosted executable builds every user function is
     // `internal`, which lets LLVM inline, specialize arguments, drop dead arguments,
     // and infer readonly/norecurse/nocapture across the entire program.
     out += std::string(internalizeFunctions ? "define internal " : "define dso_local ") + ret + " @" + emittedName + "(";
@@ -3944,6 +4378,7 @@ void LLVMCodeGenerator::emitFunction(const FunctionDecl& fn, std::string& out) {
         scopeOrder.back().push_back(p.name);
         body.push_back("  " + address + " = alloca " + llvmType(p.type.get()));
         body.push_back("  store " + llvmType(p.type.get()) + " %" + p.name + ", ptr " + address);
+        initializeDropFlag(localScopes.back()[p.name], true);
     }
 
     emitBlock(fn.body);
@@ -4029,6 +4464,18 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
     out += "%LannerDynArray = type { ptr, i64, i64, ptr }\n";
     out += "%LannerArenaNode = type { ptr, i8 }\n\n";
     out += "declare void @llvm.trap()\n";
+    out += "declare i64 @write(i32, ptr, i64)\n";
+    out += "@.lanner.msg.bounds = private unnamed_addr constant [28 x i8] c\"lanner: index out of bounds\\0A\"\n";
+    out += "@.lanner.msg.div = private unnamed_addr constant [71 x i8] c\"lanner: integer division trap (divisor is zero, or MIN / -1 overflows)\\0A\"\n";
+    out += "@.lanner.msg.shift = private unnamed_addr constant [46 x i8] c\"lanner: shift count exceeds integer bit width\\0A\"\n";
+    out += "@.lanner.msg.slice = private unnamed_addr constant [27 x i8] c\"lanner: slice out of range\\0A\"\n";
+    out += "@.lanner.msg.readfile = private unnamed_addr constant [49 x i8] c\"lanner: readFile could not open or read the file\\0A\"\n";
+    out += "define internal void @lanner_panic(ptr %msg, i64 %len) {\n";
+    out += "entry:\n";
+    out += "  call i64 @write(i32 2, ptr %msg, i64 %len)\n";
+    out += "  call void @llvm.trap()\n";
+    out += "  unreachable\n";
+    out += "}\n";
     out += "declare void @llvm.assume(i1)\n";
     out += "declare i1 @llvm.expect.i1(i1, i1)\n";
     out += "declare noalias ptr @malloc(i64) allocsize(0)\n";
@@ -4042,6 +4489,15 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
     out += "declare i32 @memcmp(ptr, ptr, i64)\n";
     out += "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n";
     out += "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n";
+    // Saturating float->int conversions (NaN -> 0, out-of-range clamps to the
+    // destination's min/max). Every float->int cast lowers through these so the
+    // result never depends on the optimization level.
+    for (const char* width : {"i8", "i16", "i32", "i64"}) {
+        out += std::string("declare ") + width + " @llvm.fptosi.sat." + width + ".float(float)\n";
+        out += std::string("declare ") + width + " @llvm.fptoui.sat." + width + ".float(float)\n";
+        out += std::string("declare ") + width + " @llvm.fptosi.sat." + width + ".double(double)\n";
+        out += std::string("declare ") + width + " @llvm.fptoui.sat." + width + ".double(double)\n";
+    }
     out += "declare ptr @fopen(ptr, ptr)\n";
     out += "declare i32 @fseek(ptr, i64, i32)\n";
     out += "declare i64 @ftell(ptr)\n";
@@ -4089,6 +4545,7 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
         out += "declare ptr @__lanner_shell_which(ptr)\n";
         out += "declare i64 @__lanner_string_parse_i64(ptr)\n";
         out += "declare double @__lanner_string_parse_f64(ptr)\n";
+        out += "declare double @__lanner_parse_f64_range(ptr, i64, i64)\n";
         out += "declare i32 @__lanner_string_contains(ptr, ptr)\n";
         out += "declare i32 @__lanner_string_startsWith(ptr, ptr)\n";
         out += "declare i32 @__lanner_string_endsWith(ptr, ptr)\n";
@@ -4467,7 +4924,7 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
         out += "fail_no_close:\n";
         out += "  br label %fail\n";
         out += "fail:\n";
-        out += "  call void @llvm.trap()\n";
+        out += "  call void @lanner_panic(ptr @.lanner.msg.readfile, i64 49)\n";
         out += "  unreachable\n";
         out += "}\n\n";
         out += "@.lanner.empty = private unnamed_addr constant [1 x i8] c\"\\00\"\n\n";
@@ -4492,9 +4949,34 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
         out += "  call i32 (ptr, ...) @printf(ptr @.lanner.print_u64, i64 %value)\n";
         out += "  ret void\n";
         out += "}\n\n";
+        out += "declare double @strtod(ptr, ptr)\n";
+        out += "declare i32 @snprintf(ptr, i64, ptr, ...)\n";
+        out += "@.lanner.fmt_prec_g = private unnamed_addr constant [5 x i8] c\"%.*g\\00\"\n";
+        out += "@.lanner.fmt_str_nl = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"\n";
+        out += "define internal void @lanner_print_f64_shortest(double %v) {\n";
+        out += "entry:\n";
+        out += "  %buf = alloca [64 x i8]\n";
+        out += "  %prec = alloca i32\n";
+        out += "  store i32 1, ptr %prec\n";
+        out += "  br label %try\n";
+        out += "try:\n";
+        out += "  %p = load i32, ptr %prec\n";
+        out += "  %bp = getelementptr [64 x i8], ptr %buf, i64 0, i64 0\n";
+        out += "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %bp, i64 64, ptr @.lanner.fmt_prec_g, i32 %p, double %v)\n";
+        out += "  %back = call double @strtod(ptr %bp, ptr null)\n";
+        out += "  %same = fcmp oeq double %back, %v\n";
+        out += "  %atmax = icmp sge i32 %p, 17\n";
+        out += "  %stop = or i1 %same, %atmax\n";
+        out += "  %next = add i32 %p, 1\n";
+        out += "  store i32 %next, ptr %prec\n";
+        out += "  br i1 %stop, label %out, label %try\n";
+        out += "out:\n";
+        out += "  call i32 (ptr, ...) @printf(ptr @.lanner.fmt_str_nl, ptr %bp)\n";
+        out += "  ret void\n";
+        out += "}\n";
         out += "define internal void @__lanner_print_f64(double %value) {\n";
         out += "entry:\n";
-        out += "  call i32 (ptr, ...) @printf(ptr @.lanner.print_f64, double %value)\n";
+        out += "  call void @lanner_print_f64_shortest(double %value)\n";
         out += "  ret void\n";
         out += "}\n\n";
         out += "define internal void @__lanner_print_bool(i1 %value) {\n";
@@ -4564,7 +5046,7 @@ std::string LLVMCodeGenerator::generate(const Program& program, bool runtime, co
         out += "  call void @llvm.trap()\n";
         out += "  unreachable\n";
         out += "}\n\n";
-        // Lanner 3.0.0: shared cold growth path for dynamic-array push.
+        // Lanner 4.0.0: shared cold growth path for dynamic-array push.
         out += "define internal { ptr, i64 } @__lanner_array_grow(ptr %data, i64 %len, i64 %cap, ptr %arena, i64 %elem) cold noinline nounwind {\n";
         out += "entry:\n";
         out += "  %cap.nonzero = icmp ne i64 %cap, 0\n";

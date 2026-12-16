@@ -1,0 +1,3 @@
+main() i32:
+    x: i32 = null
+    return 42

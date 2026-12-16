@@ -1,0 +1,4 @@
+static K: i32 = 7
+
+main() i32:
+    return K

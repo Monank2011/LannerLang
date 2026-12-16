@@ -1,0 +1,6 @@
+make_ref() &i32:
+    value: i32 = 7
+    return &value
+
+main() i32:
+    return 0

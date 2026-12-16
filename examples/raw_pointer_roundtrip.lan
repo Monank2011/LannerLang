@@ -1,0 +1,5 @@
+main() i32:
+    v: i32 = 7
+    unsafe:
+        p: *mut i32 = &raw v
+        return *p

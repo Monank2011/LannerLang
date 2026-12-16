@@ -1,0 +1,6 @@
+main() i32:
+    maybe: []i32? = none
+    take maybe is Some(values) -> return values[0]
+    maybe = [4, 5]
+    take maybe is Some(values) -> return values[0] + values[1]
+    return 4

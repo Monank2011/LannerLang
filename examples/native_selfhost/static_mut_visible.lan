@@ -1,0 +1,16 @@
+static mut C: i64 = 7
+
+bump() void:
+    C += 1
+
+read_twice() i64:
+    bump()
+    return C
+
+main() i32:
+    bump()
+    bump()
+    C != 9 -> return 1
+    if read_twice() != 10:
+        return 2
+    return 0

@@ -1,0 +1,6 @@
+A[b: B, c: E]
+B[x: i32, a: [2]A2]
+A2[v: u8]
+enum E:
+    P = 1
+    Q = 2

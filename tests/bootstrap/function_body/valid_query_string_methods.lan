@@ -1,0 +1,11 @@
+main() i32:
+    s: string = "hello world"
+    a: bool = s.contains("lo")
+    b: bool = s.startsWith("he")
+    c: bool = s.endsWith("ld")
+    d: i64 = s.find("wor")
+    e: bool = s.equalsIgnoreCase("HELLO WORLD")
+    n: usize = s.len()
+    if a && b && c && e && n == 11 && d == 6:
+        return 0
+    return 1

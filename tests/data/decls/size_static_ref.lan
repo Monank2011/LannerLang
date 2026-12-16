@@ -1,0 +1,2 @@
+static A_LIMIT: i32 = 4
+static B_BAD: [A_LIMIT]i32 = [1, 2, 3, 4]

@@ -1,0 +1,10 @@
+extractSome() []i32:
+    maybe: []i32? = [31, 32]
+    take maybe is Some(values) -> return values
+    return [0]
+
+main() i32:
+    extracted: []i32 = extractSome()
+    if extracted[0] != 31 || extracted[1] != 32:
+        return 1
+    return 0

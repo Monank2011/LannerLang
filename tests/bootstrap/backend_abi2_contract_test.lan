@@ -1,0 +1,145 @@
+# Contract-level regression test for BACKEND_ABI 2. It deliberately corrupts copied table metadata
+# and type records, verifies that validation rejects each mutation, then checks state-safe access.
+import "../../selfhost/frontend/parser.lan"
+import "../../selfhost/frontend/lexer.lan" as lex
+import "../../selfhost/frontend/diag.lan"
+import "../../selfhost/frontend/comptime.lan"
+import "../../selfhost/frontend/decls.lan"
+import "../../selfhost/frontend/exprcheck.lan"
+import "../../selfhost/frontend/bodycheck.lan"
+import "../../selfhost/backend/interface.lan"
+import "../../selfhost/backend/typed_ast.lan"
+
+failContract(message: string) i32:
+    writeRaw("FAIL ABI2 contract: ")
+    writeRaw(message)
+    writeByteRaw(10)
+    return 1
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if !ev.failed:
+        checkStaticInitializerTypes(&mut ps, &mut ev, &reg)
+    if !ev.failed:
+        checkSimpleFunctionBodies(&mut ps, &mut ev, &reg)
+    if ev.failed:
+        writeRaw("FAIL fixture semantic check: ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 1
+
+    table = buildBackendTypeTable(&mut ps)
+    if !validateBackendTypeTable(&mut ps, &table):
+        return failContract("valid fixture rejected")
+    if table.complete:
+        # A resolved value exposes its exact type ID.
+        resolvedNode: i32 = -1
+        nonvalueNode: i32 = -1
+        for k in 0..table.sourceNodeCount:
+            if table.nodeTypeStates[k] == 1 && resolvedNode < 0:
+                resolvedNode = k as i32
+            if table.nodeTypeStates[k] == 0 && ps.nodes[k].kind >= NK_IntLit && ps.nodes[k].kind <= NK_Slice && nonvalueNode < 0:
+                nonvalueNode = k as i32
+        if resolvedNode < 0 || nonvalueNode < 0:
+            return failContract("complete fixture lacks resolved/non-value expression states")
+        savedType: i32 = table.nodeTypeIds[resolvedNode as usize]
+        if backendResolvedTypeId(&table, resolvedNode) != savedType:
+            return failContract("resolved accessor did not return type ID")
+        if backendResolvedTypeId(&table, nonvalueNode) != -1:
+            return failContract("non-value syntax exposed a type ID")
+        if backendResolvedTypeId(&table, -1) != -1 || backendResolvedTypeId(&table, table.sourceNodeCount as i32) != -1:
+            return failContract("out-of-range accessor did not fail closed")
+
+        # Type IDs must point to NK_Type, not merely an in-range AST node.
+        savedAnnotationType: i32 = ps.nodeTypeByNode[resolvedNode as usize]
+        table.nodeTypeIds[resolvedNode as usize] = ps.root
+        ps.nodeTypeByNode[resolvedNode as usize] = ps.root
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("non-type node accepted as type ID")
+        table.nodeTypeIds[resolvedNode as usize] = savedType
+        ps.nodeTypeByNode[resolvedNode as usize] = savedAnnotationType
+        if !validateBackendTypeTable(&mut ps, &table):
+            return failContract("restored table rejected")
+
+        # State 0/2 may never carry an ID, and complete must agree with unresolvedCount.
+        table.nodeTypeStates[resolvedNode as usize] = 0
+        ps.nodeTypeStateByNode[resolvedNode as usize] = 0
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("state/id mismatch accepted")
+        table.nodeTypeStates[resolvedNode as usize] = 1
+        ps.nodeTypeStateByNode[resolvedNode as usize] = 1
+
+        # An ordinary value expression cannot be relabelled as a non-value node to fake completeness.
+        table.nodeTypeIds[resolvedNode as usize] = -1
+        ps.nodeTypeByNode[resolvedNode as usize] = -1
+        table.nodeTypeStates[resolvedNode as usize] = 0
+        ps.nodeTypeStateByNode[resolvedNode as usize] = 0
+        table.resolvedCount = table.resolvedCount - 1
+        table.nonValueCount = table.nonValueCount + 1
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("ordinary expression accepted as non-value syntax")
+        table.nodeTypeIds[resolvedNode as usize] = savedType
+        ps.nodeTypeByNode[resolvedNode as usize] = savedAnnotationType
+        table.nodeTypeStates[resolvedNode as usize] = 1
+        ps.nodeTypeStateByNode[resolvedNode as usize] = 1
+        table.resolvedCount = table.resolvedCount + 1
+        table.nonValueCount = table.nonValueCount - 1
+
+        table.complete = false
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("contradictory complete flag accepted")
+        table.complete = true
+        table.resolvedCount = table.resolvedCount + 1
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("contradictory summary counters accepted")
+        table.resolvedCount = table.resolvedCount - 1
+
+        # Nested type nodes must be valid too, not only the top-level type reference.
+        nestedType: i32 = -1
+        for k in 0..ps.sourceNodeCount:
+            if ps.nodes[k].kind == NK_Type && ps.nodes[k].b >= 0 && nestedType < 0:
+                nestedType = k as i32
+        if nestedType < 0:
+            return failContract("fixture lacks nested generic/function type shape")
+        savedChild: i32 = ps.nodes[nestedType as usize].b
+        ps.nodes[nestedType as usize].b = ps.root
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("invalid nested type reference accepted")
+        ps.nodes[nestedType as usize].b = savedChild
+        savedFlags: i32 = ps.nodes[savedType as usize].flags
+        ps.nodes[savedType as usize].flags = savedFlags | 128
+        if validateBackendTypeTable(&mut ps, &table):
+            return failContract("unknown type flag accepted")
+        ps.nodes[savedType as usize].flags = savedFlags
+        if !validateBackendTypeTable(&mut ps, &table):
+            return failContract("restored type tree rejected")
+    else:
+        # Partial tables are structurally valid, but unresolved values never expose a type ID.
+        if table.unresolvedCount == 0:
+            return failContract("complete=false without unresolved expression")
+        unresolvedNode: i32 = -1
+        for j in 0..table.sourceNodeCount:
+            if table.nodeTypeStates[j] == 2 && unresolvedNode < 0:
+                unresolvedNode = j as i32
+        if unresolvedNode < 0 || backendResolvedTypeId(&table, unresolvedNode) != -1:
+            return failContract("unresolved expression exposed a type ID")
+        if table.complete:
+            return failContract("partial table marked complete")
+
+    writeRaw("backend ABI 2 contract test: PASS")
+    writeByteRaw(10)
+    return 0

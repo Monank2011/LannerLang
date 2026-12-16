@@ -1,0 +1,5 @@
+main() i32:
+    c: u64 = 12
+    r: u64 = (1 + 2) * 3 & c
+    print(r)
+    return 0

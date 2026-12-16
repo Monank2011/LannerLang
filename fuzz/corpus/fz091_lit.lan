@@ -1,0 +1,4 @@
+main() i32:
+    r: i64 = -(2)
+    print(r)
+    return 0

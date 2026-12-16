@@ -1,0 +1,6 @@
+S[items: []i32]
+
+main() i32:
+    s = S[items: []i32]
+    s.items.push(1)
+    return 0

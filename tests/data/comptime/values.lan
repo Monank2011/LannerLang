@@ -1,0 +1,33 @@
+comptime A = 2 + 3 * 4
+comptime B = 0xFF & 0b1010 | 1 << 4
+comptime C = -A + 100
+comptime D = A / 3
+comptime E = 17 % 5
+comptime F = 1.5 + 2
+comptime G = 10 / 4.0
+comptime H = A == 14
+comptime S = "hi\n\"x\""
+comptime T = S == "hi"
+comptime U = (3 < 4) == (5 > 6)
+comptime V = !(A > 3)
+comptime W = -8 >> 1
+comptime X = 1 << 62
+comptime Y = 9223372036854775807
+comptime Z = -9223372036854775807 - 1
+comptime FA = 0.1 + 0.2
+comptime FB = 1e300 * 1e10
+comptime FC = -0.0
+comptime FD = 3 + 1.5
+comptime FE = 1 < 1.5
+comptime FF = 2 == 2.0
+comptime FG = 1_000 + 0x1F_F
+comptime FH = 6.02e23 / 1.0e-3
+comptime FI = -7 / 2
+comptime FJ = -7 % 3
+comptime FK = (1 + 2) * (3 - 4) ^ 5
+comptime FL = "a" != "b"
+comptime SZ = 4
+Grid[cells: [SZ * 2]u8, extra: [SZ]Vec[[SZ - 1]i32], plain: [8]u8]
+f(a: [SZ + 1]u8, b: View[[A - 10]u8]) [A - 12]i32:
+    return 0
+static tbl: [SZ]u8 = [1, 2, 3, 4]

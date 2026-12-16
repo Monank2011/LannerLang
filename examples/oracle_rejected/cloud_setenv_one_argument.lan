@@ -1,0 +1,3 @@
+main() i32:
+    ok: bool = Process.setEnv("only")
+    return 42

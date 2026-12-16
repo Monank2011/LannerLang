@@ -1,0 +1,15 @@
+Blob[data: []i32, marker: i32]
+
+consume(values: []i32) void:
+    return
+
+main() i32:
+    blob = Blob[data: [4, 5], marker: 9]
+    i = 0
+    while i < 3:
+        consume(blob.data)
+        blob.data = [6, 7]
+        i = i + 1
+    if blob.data.len() != 2:
+        return 71
+    return blob.marker

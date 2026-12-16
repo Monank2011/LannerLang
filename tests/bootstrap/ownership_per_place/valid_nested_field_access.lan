@@ -1,0 +1,7 @@
+Point[x: i32, y: i32]
+Envelope[point: Point, count: i32]
+
+main() i32:
+    value = Envelope[point: Point[x: 11, y: 20], count: 7]
+    value.point.x = 13
+    return value.point.x + value.point.y + value.count

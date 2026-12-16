@@ -1,0 +1,24 @@
+TypeShape[a: Result[View[i32], Result[i32, string]]?, b: &mut []u8, c: *mut i32, d: unsafe fn(*mut i32)i32, e: [3]Atomic[u64]]
+
+Pair[x: i32, y: i32]
+fn42() i32:
+    return 42
+
+static Arithmetic: i32 = -(1 + 2) * ~3
+static Bytes: [3]u8 = [1, 2, 3]
+static Message: string = "hello"
+static Casted: i64 = 5 as i64
+static NullPointer: *mut u8 = null
+static AtomicValue: Atomic[u64] = 0
+static Value: Pair = Pair[x: 1, y: 2]
+static Function: fn()i32 = fn42
+static Ratio: f32 = 1.25
+static MaxByte: u8 = 255
+static Less: bool = 1 < 2
+
+add(a: i32, b: i32) i32:
+    total: i32 = a + b
+    return total
+
+main() i32:
+    return add(2, 3)

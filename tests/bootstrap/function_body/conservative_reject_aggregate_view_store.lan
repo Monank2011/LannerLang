@@ -1,0 +1,6 @@
+Holder[view: View[i32]]
+
+main() i32:
+    values: [2]i32 = [3, 4]
+    holder: Holder = Holder[view: values[:]]
+    return holder.view.len() as i32

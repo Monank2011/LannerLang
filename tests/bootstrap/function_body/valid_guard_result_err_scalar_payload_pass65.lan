@@ -1,0 +1,9 @@
+readErr() i32:
+    result: Result[i32, i32] = Err(74)
+    result is Err(payload) -> return payload
+    return 0
+
+main() i32:
+    if readErr() != 74:
+        return 1
+    return 0

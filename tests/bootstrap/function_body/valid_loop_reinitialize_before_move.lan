@@ -1,0 +1,14 @@
+Point[x: i32, y: i32]
+
+consume(point: Point) void:
+    return
+
+main() i32:
+    point: Point = Point[x: 10, y: 20]
+    count: i32 = 0
+    while count < 3:
+        point = Point[x: count, y: 20]
+        consume(point)
+        count = count + 1
+        continue
+    return 0

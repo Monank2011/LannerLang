@@ -1,0 +1,15 @@
+# Dynamic array growth: 300 pushes into an array created with no reserved capacity, so the
+# push path must grow the buffer several times. Summing the elements back gives
+# 3 * (0 + 1 + ... + 299) = 134550, and 134550 mod 256 = 150 is the exit code.
+main() i32:
+    xs: []u64 = []u64.new()
+    i: u64 = 0
+    while i < 300:
+        xs.push(i * 3)
+        i = i + 1
+    total: u64 = 0
+    j: u64 = 0
+    while j < 300:
+        total = total + xs[j]
+        j = j + 1
+    return (total % 256) as i32

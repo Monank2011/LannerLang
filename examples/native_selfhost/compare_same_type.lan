@@ -1,0 +1,6 @@
+main() i32:
+    a: i64 = 1
+    b: i64 = 2
+    if a < b:
+        return 1
+    return 0

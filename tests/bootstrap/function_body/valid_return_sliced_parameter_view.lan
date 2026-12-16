@@ -1,0 +1,7 @@
+forward_view(values: View[i32]) View[i32]:
+    return values[:]
+
+main() i32:
+    values: [1]i32 = [8]
+    view: View[i32] = values[:]
+    return forward_view(view)[0] - 8

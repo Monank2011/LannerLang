@@ -1,0 +1,4 @@
+main() i32:
+    xs: []i32 = []i32
+    xs.reserve(8)
+    return 0

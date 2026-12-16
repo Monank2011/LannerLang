@@ -1,0 +1,6 @@
+P[x: i32, y: i32]
+
+main() i32:
+    ps: []P = []P
+    ps.push(P[x: 1, y: 2])
+    return 0

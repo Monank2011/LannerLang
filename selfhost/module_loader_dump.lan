@@ -1,0 +1,16 @@
+# Test utility: expose the Lanner-written import expander's exact output.
+# Set LANNER_SELFHOST_INPUT to the root .lan file to expand.
+import "module_loader.lan" as moduleLoader
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    if stringLen(path) == 0:
+        writeStdout("LANNER_SELFHOST_INPUT is required")
+        return 2
+    loaded = moduleLoader.loaderExpandImports(path)
+    if loaded.failed:
+        writeStdout("lanner: module import cycle")
+        return 1
+    for i in 0..loaded.source.len():
+        writeByteRaw(loaded.source[i] as i64)
+    return 0

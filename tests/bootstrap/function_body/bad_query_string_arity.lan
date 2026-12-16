@@ -1,0 +1,4 @@
+main() i32:
+    s: string = "abc"
+    b: bool = s.startsWith()
+    return 0

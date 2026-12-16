@@ -1,0 +1,8 @@
+passText(value: string) void:
+    return
+
+main() i32:
+    value: string = "lanner"
+    passText(value)
+    passText(value)
+    return value.len() as i32 - 6

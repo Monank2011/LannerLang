@@ -1,0 +1,7 @@
+fn f(v: i16) i8:
+    return v as i8
+main() i32:
+    x: i16 = 5
+    y: i8 = f(x)
+    print(y)
+    return 0

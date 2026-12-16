@@ -1,6 +1,21 @@
+# Release plan
+
+- **4.0.0 (this release): native Lanner compiler, uses Clang/LLVM.** The native compiler is the default driver. It emits
+  LLVM IR and calls Clang for optimization, code generation and linking. The C++ reference compiler (oracle) is kept as the
+  parity and verification reference.
+- **5.0: the C++ oracle becomes the production compiler.** It is the most complete implementation today, so users get the
+  full language there.
+- **After 5.0: native production compiler, and Clang is dropped.** The native compiler (Lanner-written) becomes production,
+  and LLVM is driven without a C compiler dependency. The exact order of "native production" and "drop Clang" is to be
+  confirmed for the release after 5.0.
+
 # **Lanner Roadmap**
 
-Lanner 3.0.0 is the current implemented release. Systems/low-level, Web frontend, Backend/Cloud foundation, ML/AI core, Mobile targets, and Game Development core are implemented and regression-tested. The remaining items below are future language/ecosystem expansion rather than missing foundations for those domains.
+Lanner 4.0.0 is the current implemented release. Systems/low-level, Web frontend, Backend/Cloud foundation, ML/AI core, Mobile targets, and Game Development core are implemented and regression-tested. The remaining items below are future language/ecosystem expansion rather than missing foundations for those domains.
+
+## **Current compiler-safety milestone (Pass 40)**
+
+Pass 40 hardens transfer-aware cleanup across conditional rebinds, early returns, nested `unsafe` scopes, `break`/`continue`, and repeated holder transfers. A new assignment-boundary outlives check rejects Views/references and nested borrow origins whose local backing storage is in a deeper lexical scope than their destination; in particular, a View of a consuming-`take` guard's extracted local payload cannot escape to an outer binding. Pass 39's stable token/current-holder model and Pass 38's cleanup trampolines remain in place. Dynamic index/slice and raw-pointer aliasing remain conservative. See `WHAT_IS_LEFT_CURRENT.txt` and `docs/OWNERSHIP_BORROW_TRANSFER_EDGES_PASS_40.md`. Field-level runtime drop flags/destruction, source partial moves, self-hosted borrow/origin parity, complete CTest/frontend parity, typed/recursive bootstrap and C++ removal remain open.
 
 ## **Language**
 
@@ -101,4 +116,21 @@ Remaining DevOps ecosystem work is intentionally outside the core runtime: packa
 
 ## Bootstrap status
 
-The native Lanner-written compiler has a recursive stage-1 -> stage-2 -> stage-3 fixed point for its supported bootstrap subset. It is **not yet feature-complete with the production compiler**. Full typed parsing, semantic analysis, language services, platform project generation, and the complete native LLVM surface still depend on the C++ production compiler. See [`docs/BOOTSTRAP_AUDIT.md`](docs/BOOTSTRAP_AUDIT.md).
+The native Lanner-written compiler has a recursive stage-1 -> stage-2 -> stage-3 fixed point for its supported bootstrap subset. The Lanner-written frontend reaches byte-identical lexer/parser/comptime/declaration parity and includes separately gated static-initializer typing plus a restricted function-body checker for scalar expressions, direct calls, returns, simple `if`/`while` blocks, integer range-loop bounds, loop-control placement, aggregate literals, field/index reads and writes, array/View collection iteration, bounded array/View/EditView slices, fixed-array literal/index/slice bounds, enum-qualified values, `View`/`EditView` write restrictions, and basic return-path/unreachable checks. The checker compiles through native stage 1 and stage 2 with byte-identical emitted LLVM. Its current 45-case body gate establishes only bounded accept/reject parity and deliberately skips unsupported bodies. Lanner is **not yet feature-complete with the production compiler**: full semantic and ownership/borrow analysis, complete driver/toolchain workflow, authoritative production code generation, runtime namespace lowering, and platform project generators still depend on C++. See `docs/BOOTSTRAP_AUDIT.md`, `docs/BOOTSTRAP_PROGRESS_2026-10.md`, and [`selfhost/frontend/README.md`](selfhost/frontend/README.md).
+
+
+## Experimental AST-directed LLVM backend status (14 October 2026)
+
+The isolated `LANNER_BACKEND=custom` backend now consumes the versioned `SemanticModule v4` handoff
+and lowers scalar/control-flow programs, integer ranges, checked arithmetic, scalar statics and string
+storage, plus a bounded aggregate slice: fixed-size local arrays and flat structs with scalar/string
+fields. The aggregate path supports literals, field/index reads and writes, by-value internal function
+arguments/returns, and field extraction from aggregate rvalues. Fixed-array indexing checks negative and
+upper-bound cases before executing an `inbounds` GEP. Focused native tests execute at Clang `-O0` and
+`-O3`: the scalar, CFG, range, checked-arithmetic, binding, global/string and aggregate fixtures return
+63, 45, 59, 98, 28, 31 and 32 respectively. Nested/dynamic/managed aggregates, pointer/reference memory
+lowering, aggregate statics, ownership cleanup, complete external target ABI behavior, diagnostics parity,
+and driver/tooling migration remain open. The default compiler path is unchanged; see
+The custom backend prototype was removed in 4.0.0; LLVM is the permanent backend. The
+production C++ implementation remains in place until broad feature parity and reproducible end-to-end
+native bootstrap are verified. LannerLang is not yet C++-free.

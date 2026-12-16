@@ -1,6 +1,39 @@
-# **LannerLang 3.0.0**
+# **LannerLang 4.0.0**
 
-## **What is new in Lanner 3.0.0**
+## A quick, honest warning
+
+Look, I originally built this project when I was 15 years old. It has been updated, but do not expect miracles or absolute perfection. It's built with passion, not corporate enterprise standards, so please don't expect heaven. If you find something rough around the edges, open an issue or send a pull request—I’m still learning and improving it.
+
+## Current engineering status: Pass 94
+
+Pass 94 adds edge-indexed ownership-candidate replay seeded by native `BodyEnv` move-state snapshots keyed by parser declaration-node identity. The focused Pass 94 CTests pass 3/3, the generated replay checker passes ASan/leak and no-C++-linkage checks, and the bounded runtime counter gate matches five synthetic cleanup-count predictions at `-O0`/`-O3`. The full `bodycheck.lan --check`, fresh Pass 94 C++ compiler build, full project CTest suite, and stage-1/2/3 bootstrap fixed point remain unverified. Production cleanup emission stays disabled. See `LannerLang-Pass-94-Report.md` and `LannerLang-Pass-94-Ownership-Note.md`.
+
+# **LannerLang 4.0.0**
+
+## Pass 62: invariant-preserving loop-local View reinitialization
+
+The Lanner-written body checker now supports reinitializing a pre-existing local `View` inside a top-level `while`/`for` loop when every supported whole-binding write preserves the exact borrowed-parameter origin recorded at loop entry. Return aliases inside a verified loop use that loop-entry boundary, not an unrelated later assignment. Divergent-owner rebinding, unrelated scalar mutation, nested loops, guards, and unresolved aliases remain explicitly PARTIAL. The Pass 62 standalone checker gate and its CTest target pass all five phases; the historical Pass 60 and Pass 61 loop gates also pass individually. The native Pass 62 CLI parity matrix is registered but unverified because the source archive has no native stage-2 compiler. No new clean-seed bootstrap/fixed-point or C++-free production compiler is claimed. See `LannerLang-Pass-62-Report.txt`, `LannerLang-Pass-62-Remaining-Work.txt`, and `PASS_62_REPORT.txt`.
+
+## Pass 49: mixed aggregate ownership across joins and loop exits
+
+The dedicated, non-installed `lanner_partial_move_test` now has three additional end-to-end
+regressions: moving a deeply nested aggregate while preserving scalar siblings, replacing
+a subtree after a join where one branch moved the old subtree, and moving/reinitializing a
+whole subaggregate across a loop backedge with `continue` and `break`. The verifier checks
+field drop-flag clearing and reactivation in generated LLVM and runs native code with
+AddressSanitizer/leak detection at Clang `-O0` and `-O3`. The production compiler still rejects
+source-level partial moves. See `docs/OWNERSHIP_PARTIAL_MOVE_AGGREGATE_CONTROL_PASS49.md`,
+`PASS_49_REPORT.txt`, and `WHAT_IS_LEFT_CURRENT_PASS_49.txt`.
+
+## Pass 42: place-to-runtime ownership transition bridge
+
+The LLVM backend now lowers named-field ownership transitions through relative dot-separated place paths. Whole-binding moves deactivate the complete tracked subtree; a named-field move clears only that field and its nested owning fields; named-field replacement restores only its assigned subtree. Dynamic indexed/sliced owning moves and projected moves through references fail closed. Source-level partial moves remain rejected until the immediate typechecker uses per-place state and actual partial-move programs pass branch/loop/exit sanitizer tests. Production and Lanner-written checkers reject the new branch, loop, reinit, return, break, continue, nested, and trap fixtures consistently. See `docs/OWNERSHIP_PLACE_RUNTIME_BRIDGE_PASS_42.md` for details and limitations.
+
+## Pass 41: per-field runtime drop flags and deterministic field cleanup
+
+The production LLVM backend now allocates runtime drop flags for owning named struct fields and recursively for nested named struct fields. Whole-value initialization and replacement activate the complete field subtree, whole-value moves deactivate the source subtree, and named-field replacement reactivates only the assigned projection. Recursive destruction tests each field flag and clears it before dropping the field. Arrays/elements and Optional/Result payload internals remain whole-field units, and source-level partial moves remain rejected until semantic and self-hosted ownership checks can agree with the runtime field state. See `docs/OWNERSHIP_FIELD_DROP_FLAGS_PASS_41.md` and `WHAT_IS_LEFT_PASS_41.txt` for coverage and limits.
+
+## **Language feature overview**
 
 ### Compound assignment
 
@@ -36,6 +69,34 @@ for i in 1..=10:      # 1, 2, ... 10   (inclusive)
 - `elif cond:` is shorthand for `else if cond:`.
 - Digit separators in numeric literals: `1_000_000`, `0xFF_FF`, `0b1010_0101`, `3.141_592`.
 
+### More ergonomics
+
+```lanner
+import "lexer.lan" as lex          # namespaced import: lex.Lexer, lex.tokenize(...)
+
+Stack[items: []i32, packed: i32]     # `packed`, `align`, `section`, `threadLocal`, `fn` are valid names
+
+pushTwice(s: &mut Stack, a: i32, b: i32):     # the return type may be omitted (means void)
+    s.items.push(a)                           # push/reserve/pop work through struct fields
+    s.items.push(b)
+
+digit(v: u64) u64:
+    return 48 + v % 10                        # a literal on the LEFT adopts the other operand's type
+```
+
+- `xs.pop()` removes and returns the last element of a dynamic array of copy elements (integers, floats, bool,
+  char). Popping an empty array traps, exactly like an out-of-range index.
+- `push`, `reserve` and `pop` accept a field chain rooted at an owned local or a `&mut` struct (`lx.tokens.push(t)`);
+  through an immutable `&` reference they are rejected.
+- `import "file.lan" as alias` gives the file its own namespace: its top-level names are reachable as `alias.name`
+  (functions, structs, enums, constants, statics, and in types and struct literals: `alias.Counter[size: 1]`).
+  Two modules may therefore declare the same names. Plain `import "file.lan"` is unchanged and shares the global
+  namespace. Notes: diagnostics show the mangled name (`alias__name`); `extern` declarations are never namespaced;
+  an alias is resolved before local variables, so avoid variables named like an alias.
+- `parseF64(bytes, start, len)` parses the decimal text `bytes[start..start+len)` of a `[]u8` into an `f64`.
+- `fn`, `packed`, `align`, `section` and `threadLocal` are soft keywords: they act as keywords in their own
+  positions and are ordinary names everywhere else.
+
 ### Performance and tooling
 
 - Dynamic-array growth (capacity doubling, overflow checks, arena/heap allocation, copy) is one shared
@@ -58,11 +119,17 @@ The hosted backend/cloud runtime adds TCP/UDP sockets, scalable readiness pollin
 
 The DevOps/scripting runtime adds process arguments, environment management, filesystem and path APIs, lightweight regex, shell command/output helpers, executable lookup, and compiled-script execution through `lanner --script ... -- args`. See [`docs/DEVOPS_SCRIPTING.md`](docs/DEVOPS_SCRIPTING.md) and [`examples/devops_script.lan`](examples/devops_script.lan).
 
-The Version 1 native engine readiness audit now verifies that Lanner can compile and execute representative chess bitboard/search code, the UCI runtime, and a representative 45,192 → 16 → 32 → 1 quantized NNUE inference path entirely from Lanner source. See [`docs/CHESS_NNUE_AUDIT.md`](docs/CHESS_NNUE_AUDIT.md), [`examples/chess_engine_kernel_audit.lan`](examples/chess_engine_kernel_audit.lan), and [`examples/nnue_host_audit.lan`](examples/nnue_host_audit.lan).
+The Version 1 native engine readiness audit now verifies that Lanner can compile and execute representative chess bitboard/search code, the UCI runtime, and a representative 45,192 → 16 → 32 → 1 quantized NNUE inference path entirely from Lanner source. See `docs/CHESS_NNUE_AUDIT.md`, [`examples/chess_engine_kernel_audit.lan`](examples/chess_engine_kernel_audit.lan), and [`examples/nnue_host_audit.lan`](examples/nnue_host_audit.lan).
 
 The compiler is designed so the source-level memory rules are authoritative. Backend lowering must preserve those rules rather than inventing a separate safety convention.
 
-Full self-hosting is not yet claimed: the recursive Lanner-written bootstrap covers a supported subset, while the complete production compiler and platform driver remain in C++. See [`docs/BOOTSTRAP_AUDIT.md`](docs/BOOTSTRAP_AUDIT.md).
+### Native migration status (12 October 2026)
+
+The project now has a reproducible Lanner-seeded bootstrap for the implemented native subset. The bootstrap verifies stage-2/stage-3 LLVM fixed-point equality, builds five Lanner-written frontend/checking workers, and audits their executables for detected C++ runtime dependencies. The lexer, parser/AST, comptime, and declaration dump modes match the production reference across 388 `.lan` files each (1,552 output/exit-status comparisons, zero mismatches). The bounded Lanner body checker also has a first local borrow/liveness pass covering overlapping views, exclusive `EditView` writes, last-use release, and disjoint struct fields.
+
+This is not yet full production self-hosting: the authoritative production typechecker, complete move/borrow/data-flow analysis, LLVM backend/ABI paths, and game/web/mobile project generators remain in C++. The regular CMake production build still uses C++; the native release is a separately tested subset and must not be represented as feature-equivalent 4.0.0. See [`docs/SELFHOST_DRIVER_MIGRATION.md`](docs/SELFHOST_DRIVER_MIGRATION.md) and [`docs/NATIVE_SELFHOST_RELEASE.md`](docs/NATIVE_SELFHOST_RELEASE.md).
+
+Full self-hosting is not yet claimed: the recursive Lanner-written bootstrap covers a supported subset, while the complete production compiler and platform driver remain in C++. The source now includes an isolated native-only distribution pipeline (`./tools/build_native_selfhost_release.sh`), which packages the recursive stage-3 compiler without the C++ implementation or C++ runtime in the shipped executable; the C++ compiler remains a temporary stage-0 seed and feature-complete reference. See [`docs/NATIVE_SELFHOST_RELEASE.md`](docs/NATIVE_SELFHOST_RELEASE.md), [`docs/SELFHOST_DRIVER_MIGRATION.md`](docs/SELFHOST_DRIVER_MIGRATION.md), `docs/BOOTSTRAP_AUDIT.md`, and the current `V4 release audit`.
 
 ---
 
@@ -85,30 +152,30 @@ Lanner's borrow lifetimes are **inferred**. Ordinary source code does not requir
 
 The core model does **not** require tracing garbage collection and does **not** silently introduce reference counting for ordinary values.
 
-[![Release](https://img.shields.io/github/v/release/Monank2011/LannerLang?display_name=tag&sort=semver)](https://github.com/Monank2011/LannerLang/releases/tag/v3.0.0)
+[![Release](https://img.shields.io/github/v/release/Monank2011/LannerLang?display_name=tag&sort=semver)](https://github.com/Monank2011/LannerLang/releases/tag/v4.0.0)
 [![License](https://img.shields.io/github/license/Monank2011/LannerLang)](LICENSE)
 [![Build](https://img.shields.io/badge/build-CMake%20%2B%20C%2B%2B17-blue)](CMakeLists.txt)
 
-> **Lanner 3.0.0 is the current major release.** Download a ready-to-run compiler below, or build the compiler from source.
+> **LannerLang 4.0.0 is the current source release.** Build the production compiler from this source tree; binary release links below are the expected GitHub release assets when published.
 
 ### Release downloads
 
-- **[Linux x86_64 compiler](https://github.com/Monank2011/LannerLang/releases/download/v3.0.0/lanner-3.0.0-linux-x86_64.tar.gz)**
-- **[Windows x86_64 compiler](https://github.com/Monank2011/LannerLang/releases/download/v3.0.0/lanner-3.0.0-windows-x86_64.zip)**
-- **[Source code (this repository)](https://github.com/Monank2011/LannerLang/tree/v3.0.0)**
+- **[Linux x86_64 compiler](https://github.com/Monank2011/LannerLang/releases/download/v4.0.0/lanner-4.0.0-linux-x86_64.tar.gz)**
+- **[Windows x86_64 compiler](https://github.com/Monank2011/LannerLang/releases/download/v4.0.0/lanner-4.0.0-windows-x86_64.zip)**
+- **[Source code (this repository)](https://github.com/Monank2011/LannerLang/tree/v4.0.0)**
 
 Each binary package includes the `lanner` compiler, runtime support files, examples, and an installer that downloads official LLVM/Clang **23.1.2** into a Lanner-owned side-by-side directory. The installer verifies the download checksum and does not replace a system LLVM installation. SHA-256 checksums are published with the GitHub release. See [`docs/release/README.md`](docs/release/README.md).
 
 For convenience, see the [installation guide](docs/INSTALL.md) for a `pip` command that fetches the latest release and a `g++` source-build command.
 
-New users can start with the [**Lanner 3.0.0 Handbook**](Lanner_handbook.md), a practical guide to the language, ownership model, syntax, runtime, and V1 capabilities.
+New users can start with the [**Lanner 4.0.0 Handbook**](Lanner_handbook.md), a practical guide to the language, ownership model, syntax, runtime, and V1 capabilities.
 
 
 ---
 
-## **Version 3.0.0**
+## **Version 4.0.0**
 
-Lanner 3.0.0 is the current published implementation of the Lanner compiler and language surface.
+LannerLang 4.0.0 is the current version of the compiler and language source. The production C++ driver supports LLVM IR/object/assembly emission, executable builds, `--run`, target and toolchain options, and real `-O0` through `-O3` optimization through Clang. The native Lanner-written bootstrap compiler is a distinct, deliberately narrower implementation; see `docs/BOOTSTRAP_PROGRESS_2026-10.md` for its verified capabilities and remaining self-hosting work.
 
 The release includes:
 
@@ -135,7 +202,7 @@ The release includes:
 - **Source-aware diagnostics**
 - **Native self-hosting infrastructure**
 - **Recursive bootstrap verification**
-- **LLVM/HIR inspection and compatibility tooling**
+- **LLVM inspection and compatibility tooling**
 - **Explicit unsafe raw pointers, manual/aligned/stack allocation, and volatile/unaligned memory operations**
 - **Inline assembly, CPU feature control, SIMD values, atomics, and OS threads**
 - **C-compatible scalar/pointer/function-pointer FFI and external globals**
@@ -254,6 +321,18 @@ After a valid move, the old owner cannot continue to be used as though it owns t
 
 This prevents common **use-after-move** and **double-destruction** errors.
 
+The production typechecker tracks `Live`, `Moved`, and `MaybeMoved` states across a control-flow graph. A worklist
+reaches a fixed point across loop backedges; whole-binding assignment reinitializes the owner only after the replacement
+expression is checked. Logical `&&`/`||` expressions now give a potentially evaluated RHS its own CFG path, and literal
+left operands eliminate unreachable RHS ownership effects (`true || consume(owner)` does not move `owner`). Thus a loop
+can recreate an owner before moving it again, while a possibly executed move remains visible to later reads. Pass 34 adds
+sparse named-field paths and joins: moving one tracked place does not automatically poison a sibling path in the solver,
+and whole-aggregate reads are rejected when a descendant is moved. Pass 35 adds nested origin projections, so a read of
+`outer.inner.view` can keep the selected field's lifetime without importing unrelated sibling origins when the origin map
+is complete. Opaque/incomplete payloads remain conservative. This does not enable source-level partial moves;
+drop flags/destruction remain whole-binding. Index/slice paths remain conservative, and borrow-state analysis is not a
+general per-place solver.
+
 Field and index projections do not silently turn into owning extraction operations.
 
 ---
@@ -361,7 +440,13 @@ Arena-backed values and references remain subject to **escape and lifetime check
 value: i32? = none
 ```
 
-Optional values participate in normal ownership and destruction rules when their payload is owning.
+Optional values participate in normal ownership and destruction rules when their payload is owning. The `Some(...)` guard checks for a present value; `take` explicitly transfers a supported payload out of a named local:
+
+```lanner
+take optional is Some(item) -> use(item)
+```
+
+Without `take`, a non-Copy payload remains borrowed. Direct reference and `View` payload extraction is not yet supported.
 
 ---
 
@@ -377,7 +462,14 @@ make(x: i32) Result[i32, ErrorCode]:
     return Ok(x + 1)
 ```
 
-Supported forms include `Ok(...)`, `Err(...)`, and typed `is Ok(...)` / `is Err(...)` guards.
+Supported forms include `Ok(...)`, `Err(...)`, and typed `is Ok(...)` / `is Err(...)` guards. Explicit payload transfer uses a `take` guard:
+
+```lanner
+take result is Ok(value) -> consume(value)
+take result is Err(error) -> report(error)
+```
+
+The source is consumed only on the matching runtime path. A non-matching path retains the original owner; a join where both paths continue can require explicit reinitialization.
 
 ---
 
@@ -499,17 +591,19 @@ tools/verify_llvm_compat.sh
 
 ## **Optimization**
 
-Compiler optimization levels:
+Production C++ compiler optimization levels:
 
 ```text
 -O0  -O1  -O2  -O3
 ```
 
-The default driver level is `-O2`.
+The default production C++ driver level is `-O2`.
 
 The compiler has safe constant folding, conditional simplification, unreachable-block removal, dead pure-value elimination, safe fixed-array bounds-check elimination, and conservative scalar load forwarding in the relevant IR path.
 
 The LLVM backend then performs target-level optimization.
+
+The separate Lanner-written Native toolchain driver uses Lanner-specific profiles: `-raw`, `-balance`, `-fast` (default), and `-superfast`. The independent `-native` modifier enables host CPU tuning and can be combined with `-raw`, `-balance`, or `-fast`; `-superfast` already includes it. These controls apply to the Native driver only; the production C++ compiler retains its existing `-O0` through `-O3` controls. See [`docs/NATIVE_OPTIMIZATION_PROFILES.md`](docs/NATIVE_OPTIMIZATION_PROFILES.md) for exact mapping, portability guarantees, and host-specialization behavior.
 
 ---
 
@@ -519,7 +613,7 @@ Lanner contains a Lanner-written compiler track and recursive bootstrap verifica
 
 The native self-hosting path can compile the Lanner-written compiler through the Lanner compiler itself and compare resulting stages.
 
-The bootstrap infrastructure verifies a **byte-identical stage-2/stage-3 fixed point** for the validated native path.
+The bootstrap infrastructure verifies a **byte-identical stage-2/stage-3 fixed point** for the validated native path. The Lanner-written frontend has byte-identical lexer/parser/comptime/declaration dumps, a static-initializer type pass, and a restricted function-body pass for straight-line code and simple `if`/`while` blocks, both gated against production `--check` acceptance. The body pass handles simple `if`/`while` blocks, but skips complex control flow and expression forms it does not yet support. This is incremental semantic porting, not a claim that all expression/statement, ownership/borrow, LLVM-backend, and driver code is self-hosted; see [`selfhost/frontend/README.md`](selfhost/frontend/README.md), `tools/verify_selfhost_static_initializers.sh`, and `tools/verify_selfhost_function_bodies.sh`.
 
 ---
 
@@ -568,8 +662,8 @@ See **`Benchmarks.md`** for the methodology and results.
 
 Requirements:
 
-- **CMake 3.20+**
-- **C++17 compiler**
+- **Native-only bootstrap:** Clang/LLVM and a trusted Lanner-native seed; no C/C++ compiler is configured (see [`docs/NATIVE_BOOTSTRAP.md`](docs/NATIVE_BOOTSTRAP.md)).
+- **Full production source build:** CMake 3.20+ and a C++17 compiler, until full native feature parity is complete.
 - **Clang/LLVM 15+**
 
 ```sh
@@ -578,13 +672,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-Legacy HIR compatibility:
-
-```sh
-cmake -S . -B build \
-    -DLANNER_BUILD_TESTS=ON \
-    -DLANNER_ENABLE_LEGACY_HIR=ON
-```
+The optional C++ HIR/SSA backend and its generated-C++ bootstrap have been retired. The production C++ frontend/backend still remains until the Lanner-written compiler reaches complete feature parity. See the retirement audit.
 
 ---
 
@@ -603,10 +691,9 @@ Backend selection:
 ```sh
 lanner program.lan --backend=auto
 lanner program.lan --backend=llvm
-lanner program.lan --backend=hir
 ```
 
-`auto` selects the production native LLVM path. `hir` is the optional legacy/bootstrap path.
+`auto` and `llvm` select the production LLVM backend. The former optional C++ HIR/SSA backend and its generated-C++ bootstrap have been retired.
 
 ---
 
@@ -637,7 +724,7 @@ tools/        Bootstrap and compatibility tooling
 
 ## **Release scope**
 
-Lanner 3.0.0 is a complete release of the **currently implemented language/compiler surface**, including native systems programming, browser WebAssembly, hosted backend/cloud primitives, native ML/AI compute, mobile targets, and game-development APIs.
+LannerLang 4.0.0 documents the currently implemented language/compiler surface, including native systems programming, browser WebAssembly, hosted backend/cloud primitives, native ML/AI compute, mobile targets, and game-development APIs.
 
 Future expansion focuses on broader language/ecosystem features such as general-purpose generics, richer pattern matching, modules/packages, language-level async/await, advanced GPU libraries, PGO, and broader tooling.
 
@@ -650,7 +737,7 @@ See **`LICENSE`**.
 
 ## Building on Linux and Windows
 
-Lanner 3.0.0 is designed to build on both Linux and Windows using CMake 3.20+ and a C++17 compiler. The production backend uses an external LLVM/Clang toolchain.
+Lanner 4.0.0 is designed to build on both Linux and Windows using CMake 3.20+ and a C++17 compiler. The production backend uses an external LLVM/Clang toolchain.
 
 ### Linux
 
@@ -678,8 +765,13 @@ Lanner supports browser-oriented WebAssembly builds with `lanner --web`; see `do
 
 ## Mobile targets
 
-Lanner 3.0.0 includes native Android and iOS target support, mobile project generation, JNI/Objective-C bridge scaffolding, native UI shells, and a platform-neutral `Mobile` API for screen metrics, safe areas, storage paths, clipboard, URLs, haptics, permissions, and hardware capability queries. See `docs/Mobile.md`.
+Lanner 4.0.0 includes native Android and iOS target support, mobile project generation, JNI/Objective-C bridge scaffolding, native UI shells, and a platform-neutral `Mobile` API for screen metrics, safe areas, storage paths, clipboard, URLs, haptics, permissions, and hardware capability queries. See `docs/Mobile.md`.
 
 ## Game development
 
-Lanner 3.0.0 includes a native SDL2-backed `Game` runtime for windows, events, input, 2D rendering, textures, audio and frame timing, plus a `Graphics` layer for OpenGL and dynamically loaded native GPU APIs. `lanner --game-project` generates a portable CMake game project. See `docs/GAME_DEVELOPMENT.md`.
+Lanner 4.0.0 includes a native SDL2-backed `Game` runtime for windows, events, input, 2D rendering, textures, audio and frame timing, plus a `Graphics` layer for OpenGL and dynamically loaded native GPU APIs. `lanner --game-project` generates a portable CMake game project. See `docs/GAME_DEVELOPMENT.md`.
+
+
+### Ownership control-flow, borrow-origin, and destruction note (Pass 41)
+
+The production ownership analysis models nested `&&`/`||` short-circuit edges, loop exits, consuming guard paths and direct `trap()` termination. The borrow CFG propagates exact-token loans through loop fixed points and routes scope-exit cleanup through nested `if`, `unsafe`, `break`, `continue`, early-return, and conditional-rebind paths. Passes 39–40 distinguish token identity from the current holder, retain path-specific transfer alternatives, and reject Views/references whose local backing origin is shorter-lived than the destination. Pass 41 adds runtime drop flags for owning named fields and nested named struct fields; cleanup guards each field and clears its flag before destruction. Arrays/elements and Optional/Result payload internals still clean up as whole-field units, and source-level partial field moves remain rejected. Incomplete origin maps, dynamic index/slice aliasing, and raw-pointer aliasing stay conservative. Trap is not an exception-unwinding mechanism. See `WHAT_IS_LEFT_PASS_41.txt`, `docs/OWNERSHIP_FIELD_DROP_FLAGS_PASS_41.md`, `docs/OWNERSHIP_BORROW_TRANSFER_EDGES_PASS_40.md`, `docs/OWNERSHIP_BORROW_TOKEN_TRANSFER_PASS_39.md`, `docs/OWNERSHIP_BORROW_SCOPE_EXIT_PASS_38.md`, `docs/OWNERSHIP_PER_PLACE_PASS_34.md`, and `docs/OWNERSHIP_NESTED_ORIGIN_PROJECTION_PASS_35.md`.

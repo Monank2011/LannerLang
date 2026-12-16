@@ -1,0 +1,5 @@
+main() i32:
+    values: [3]i32 = [1, 2, 3]
+    view: View[i32] = values[:]
+    values[0] = 9
+    return view[0]

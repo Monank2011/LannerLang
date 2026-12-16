@@ -1,0 +1,4 @@
+ab(x: Nope1) i32:
+    return 0
+a(y: Nope2) i32:
+    return 0

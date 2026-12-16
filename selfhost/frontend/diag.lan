@@ -1,0 +1,99 @@
+# Lanner 4.0.0 self-hosted frontend: shared lex/parse error reporting for the dump tools.
+# Prints exactly what the C++ reference tools print: `ERROR <what()>`.
+import "parser.lan"
+import "lexer.lan" as lex
+
+writeTokText(ps: &mut Parser, ti: usize):
+    start: usize = ps.lx.tokens[ti].textStart
+    for k in 0..ps.lx.tokens[ti].textLen:
+        writeByteRaw(ps.lx.pool[start + k] as i64)
+
+writeLexError(lx: &lex.Lexer):
+    writeRaw("ERROR Lex error at ")
+    writeIntRaw(lx.errLine as i64)
+    writeRaw(":")
+    writeIntRaw(lx.errCol as i64)
+    writeRaw(": ")
+    writeRaw(lx.errMsg)
+    if lx.errHasChar:
+        writeRaw(" '")
+        writeByteRaw(lx.errChar as i64)
+        writeRaw("'")
+    writeByteRaw(10)
+
+# The C++ driver prints `ERROR <what()>`; rebuild the same message text from the recorded fields.
+writeParseError(ps: &mut Parser):
+    writeRaw("ERROR ")
+    if ps.errKind == 1:
+        writeRaw("Parse error at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(ps.errCol as i64)
+        writeRaw(": ")
+        writeRaw(ps.errMsg)
+    elif ps.errKind == 2:
+        writeRaw("Parse error at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(": ")
+        writeRaw(ps.errMsg)
+    elif ps.errKind == 3:
+        writeRaw("Invalid integer literal '")
+        writeTokText(ps, ps.errTok)
+        writeRaw("' at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(ps.errCol as i64)
+    elif ps.errKind == 4:
+        writeRaw(ps.errMsg)
+        writeRaw(" at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(ps.errCol as i64)
+    elif ps.errKind == 5:
+        # A check-phase rule enforced during parsing (statement-depth stack safety); the
+        # text matches the C++ oracle's typecheck phase byte for byte.
+        writeRaw("Type error at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(ps.errCol as i64)
+        writeRaw(": ")
+        writeRaw(ps.errMsg)
+    elif ps.errKind == 8:
+        writeRaw("Parse error at ")
+        writeIntRaw(ps.errLine as i64)
+        writeRaw(":")
+        writeIntRaw(ps.errCol as i64)
+        writeRaw(": '")
+        writeTokText(ps, ps.errTok)
+        writeRaw("' needs a simple place on its left (a variable, field, or index without calls)")
+    writeByteRaw(10)
+
+writeU64(v: u64):
+    if v >= 10:
+        writeU64(v / 10)
+    writeByteRaw((48 + v % 10) as i64)
+
+writeEscapedRange(ps: &mut Parser, start: usize, size: usize):
+    for k in 0..size:
+        ch: u8 = ps.strBytes[start + k]
+        if ch == 10:
+            writeRaw("\\n")
+        elif ch == 13:
+            writeRaw("\\r")
+        elif ch == 9:
+            writeRaw("\\t")
+        elif ch == 92:
+            writeRaw("\\\\")
+        elif ch == 34:
+            writeRaw("\\\"")
+        elif ch < 32 || ch > 126:
+            writeRaw("\\x")
+            writeByteRaw(hexDigitLower(ch >> 4) as i64)
+            writeByteRaw(hexDigitLower(ch & 15) as i64)
+        else:
+            writeByteRaw(ch as i64)
+
+hexDigitLower(n: u8) u8:
+    if n < 10:
+        return 48 + n
+    return 87 + n

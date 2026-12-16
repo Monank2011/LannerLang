@@ -1,0 +1,10 @@
+Inner[x: i32, y: i32]
+Outer[inner: Inner]
+
+consume(inner: Inner) void:
+    return
+
+main() i32:
+    outer: Outer = Outer[inner: Inner[x: 1, y: 2]]
+    consume(outer.inner)
+    return 0

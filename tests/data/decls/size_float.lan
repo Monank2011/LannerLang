@@ -1,0 +1,2 @@
+comptime N = 2.5
+S[a: [N]i32]

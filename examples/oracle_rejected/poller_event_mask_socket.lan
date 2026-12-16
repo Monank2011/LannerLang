@@ -1,0 +1,4 @@
+main() i32:
+    s: Socket = Net.udpOpen()
+    m: i32 = Poller.eventMask(s, 0)
+    return 42

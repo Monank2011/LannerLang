@@ -1,0 +1,10 @@
+Point[x: i32, y: i32]
+Bag[points: []Point, label: string]
+
+consume(bag: Bag) void:
+    return
+
+main() i32:
+    bag: Bag = Bag[points: [Point[x: 1, y: 2]], label: "packed"]
+    consume(bag)
+    return bag.points.len() as i32

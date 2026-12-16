@@ -1,0 +1,4 @@
+main() i32:
+    s: Socket = Net.udpOpen()
+    n: isize = Net.sendString(s, 5)
+    return 42

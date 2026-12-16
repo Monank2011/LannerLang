@@ -1,0 +1,8 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [1, 2, 3]
+    view: View[i32] = values[:]
+    consume(values)
+    return view[0]

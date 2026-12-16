@@ -1,0 +1,13 @@
+
+main() i32:
+    values: [2]i32 = [1, 2]
+    i: i32 = 0
+    while i < 2:
+        i = i + 1
+        if i == 1:
+            edit: EditView[i32] = values[:]
+            if i == 1:
+                break
+            edit[0] = 9
+    values[1] = 17
+    return values[0] + values[1]

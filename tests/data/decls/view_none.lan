@@ -1,0 +1,2 @@
+f(x: View) i32:
+    return 0

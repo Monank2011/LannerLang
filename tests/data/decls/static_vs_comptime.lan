@@ -1,0 +1,2 @@
+comptime N = 4
+static N: i32 = 4

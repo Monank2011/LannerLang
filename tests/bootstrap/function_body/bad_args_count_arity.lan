@@ -1,0 +1,3 @@
+main() i32:
+    c: usize = Args.count(1)
+    return 0

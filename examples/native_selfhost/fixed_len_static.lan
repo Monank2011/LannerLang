@@ -1,0 +1,4 @@
+static T: [4]i64 = [1, 2, 3, 4]
+
+main() i32:
+    return T.len() as i32

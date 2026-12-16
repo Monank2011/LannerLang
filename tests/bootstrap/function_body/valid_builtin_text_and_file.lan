@@ -1,0 +1,6 @@
+main() i32:
+    name: string = getEnv("HOME")
+    nameSize: usize = stringLen(name)
+    bytes: []u8 = readFile("some-file.txt")
+    value: f64 = parseF64(bytes, 0, nameSize)
+    return value as i32

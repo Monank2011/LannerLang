@@ -1,0 +1,14 @@
+choose(flag: bool, left: View[i32], right: View[i32]) View[i32]:
+    alias: View[i32] = left
+    while flag:
+        alias = right
+        break
+    return alias
+
+main() i32:
+    left: [1]i32 = [68]
+    right: [1]i32 = [69]
+    leftView: View[i32] = left[:]
+    rightView: View[i32] = right[:]
+    selected: View[i32] = choose(true, leftView, rightView)
+    return selected[0] - 68

@@ -1,0 +1,12 @@
+Pair[left: Arena, right: Arena]
+
+consume(value: Pair) void:
+    return
+
+main() i32:
+    value = Pair[left: Arena.create(64), right: Arena.create(128)]
+    if false:
+        consume(value)
+        return 11
+    else:
+        return 22

@@ -1,0 +1,16 @@
+consume(values: []i32) void:
+    return
+
+main() i32:
+    values: []i32 = [7]
+    outer: i32 = 0
+    while outer < 2:
+        middle: i32 = 0
+        while middle < 2:
+            inner: i32 = 0
+            while inner < 2:
+                consume(values)
+                inner = inner + 1
+            middle = middle + 1
+        outer = outer + 1
+    return 0

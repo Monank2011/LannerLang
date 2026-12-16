@@ -1,0 +1,147 @@
+# Declaration-level typechecker dump for the Lanner-written frontend. Output must be byte-identical
+# to `lanner FILE --dump-decls` (the C++ reference). Input path: LANNER_SELFHOST_INPUT.
+import "parser.lan"
+import "lexer.lan" as lex
+import "diag.lan"
+import "comptime.lan"
+import "decls.lan"
+
+writeSid(ps: &mut Parser, sid: i32):
+    if sid < 0:
+        return
+    start: usize = ps.strOff[sid as usize]
+    for k in 0..ps.strLen[sid as usize]:
+        writeByteRaw(ps.strBytes[start + k] as i64)
+
+# TypeChecker::typeToString (declared types never carry an arena origin).
+writeTypeString(ps: &mut Parser, id: i32):
+    if id < 0:
+        writeRaw("<null>")
+        return
+    n: usize = id as usize
+    flags: i32 = ps.nodes[n].flags
+    if (flags & 4) != 0:
+        writeRaw("&")
+        if (flags & 8) != 0:
+            writeRaw("mut ")
+    elif (flags & 16) != 0:
+        writeRaw("*")
+        if (flags & 8) != 0:
+            writeRaw("mut ")
+    if (flags & 1) != 0:
+        if (flags & 64) != 0:
+            writeRaw("[")
+            writeU64(ps.nodes[n].num as u64)
+            writeRaw("]")
+        else:
+            writeRaw("[]")
+    writeSid(ps, ps.nodes[n].s0)
+    gcur: i32 = ps.nodes[n].b
+    if gcur >= 0:
+        writeRaw("[")
+        first: bool = true
+        while gcur >= 0:
+            if !first:
+                writeRaw(", ")
+            first = false
+            writeTypeString(ps, gcur)
+            gcur = ps.nodes[gcur as usize].next
+        writeRaw("]")
+    if (flags & 2) != 0:
+        writeRaw("?")
+
+dumpDeclarations(ps: &mut Parser, root: usize):
+    cur: i32 = ps.nodes[root].b
+    while cur >= 0:
+        n: usize = cur as usize
+        kind: i32 = ps.nodes[n].kind
+        flags: i32 = ps.nodes[n].flags
+        if kind == NK_DeclStruct:
+            writeRaw("struct ")
+            writeSid(ps, ps.nodes[n].s0)
+            if (flags & 1) != 0:
+                writeRaw(" packed")
+            writeByteRaw(10)
+            fcur: i32 = ps.nodes[n].b
+            while fcur >= 0:
+                writeRaw("  field ")
+                writeSid(ps, ps.nodes[fcur as usize].s0)
+                writeRaw(": ")
+                writeTypeString(ps, ps.nodes[fcur as usize].a)
+                writeByteRaw(10)
+                fcur = ps.nodes[fcur as usize].next
+        elif kind == NK_DeclEnum:
+            writeRaw("enum ")
+            writeSid(ps, ps.nodes[n].s0)
+            writeByteRaw(10)
+            vcur: i32 = ps.nodes[n].b
+            while vcur >= 0:
+                writeRaw("  variant ")
+                writeSid(ps, ps.nodes[vcur as usize].s0)
+                writeRaw(" = ")
+                writeIntRaw(ps.nodes[vcur as usize].num)
+                writeByteRaw(10)
+                vcur = ps.nodes[vcur as usize].next
+        elif kind == NK_DeclFunction:
+            writeRaw("fn ")
+            writeSid(ps, ps.nodes[n].s0)
+            if (flags & 1) != 0:
+                writeRaw(" extern")
+            if (flags & 2) != 0:
+                writeRaw(" unsafe")
+            writeByteRaw(10)
+            pcur: i32 = ps.nodes[n].b
+            while pcur >= 0:
+                writeRaw("  param ")
+                writeSid(ps, ps.nodes[pcur as usize].s0)
+                writeRaw(": ")
+                writeTypeString(ps, ps.nodes[pcur as usize].a)
+                writeByteRaw(10)
+                pcur = ps.nodes[pcur as usize].next
+            writeRaw("  return: ")
+            writeTypeString(ps, ps.nodes[n].a)
+            writeByteRaw(10)
+        elif kind == NK_DeclStatic:
+            writeRaw("static ")
+            writeSid(ps, ps.nodes[n].s0)
+            writeRaw(": ")
+            writeTypeString(ps, ps.nodes[n].a)
+            if (flags & 1) != 0:
+                writeRaw(" mut")
+            if (flags & 2) != 0:
+                writeRaw(" threadlocal")
+            if (flags & 4) != 0:
+                writeRaw(" extern")
+            writeRaw(" align=")
+            writeIntRaw(ps.nodes[n].num)
+            sec: i32 = ps.nodes[n].s1
+            if sec >= 0 && ps.strLen[sec as usize] > 0:
+                writeRaw(" section=\"")
+                writeEscapedRange(ps, ps.strOff[sec as usize], ps.strLen[sec as usize])
+                writeRaw("\"")
+            writeByteRaw(10)
+        cur = ps.nodes[n].next
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeLexError(&lx)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed:
+        writeParseError(&mut ps)
+        return 1
+    ev = newEvaluator()
+    reg = newRegistry()
+    checkDeclarations(&mut ps, &mut ev, &mut reg)
+    if ev.failed:
+        writeRaw("ERROR ")
+        textWrite(&ev.msg)
+        writeByteRaw(10)
+        return 1
+    dumpDeclarations(&mut ps, ps.root as usize)
+    return 0

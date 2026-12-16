@@ -1,0 +1,6 @@
+main() i32:
+    a: [3]i32 = [1, 2, 3]
+    s: i32 = 0
+    for i in 0..a.len():
+        s += a[i]
+    return s

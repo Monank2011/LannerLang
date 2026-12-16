@@ -1,0 +1,487 @@
+# Lanner 4.0.0 self-hosted frontend: lexer.
+# A faithful port of src/lexer/lexer.cpp. Differential-tested against the C++ lexer
+# through `lanner --dump-tokens` (see tools/verify_selfhost_frontend.sh).
+import "token.lan"
+
+Token[kind: u8, line: i32, col: i32, textStart: usize, textLen: usize]
+
+Lexer[src: []u8, pos: usize, line: i32, col: i32, atLineStart: bool, indents: []i32, tokens: []Token, pool: []u8, failed: bool, errLine: i32, errCol: i32, errMsg: string, errChar: u8, errHasChar: bool]
+
+isAlpha(c: u8) bool:
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+isDigit(c: u8) bool:
+    return c >= 48 && c <= 57
+
+isXDigit(c: u8) bool:
+    return isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+newLexer(src: []u8) Lexer:
+    lx = Lexer[src: src, pos: 0, line: 1, col: 1, atLineStart: true, indents: []i32, tokens: []Token, pool: []u8, failed: false, errLine: 0, errCol: 0, errMsg: "", errChar: 0, errHasChar: false]
+    lx.indents.push(0)
+    return lx
+
+peekAt(lx: &mut Lexer, off: usize) u8:
+    idx: usize = lx.pos + off
+    if idx < lx.src.len():
+        return lx.src[idx]
+    return 0
+
+isAtEnd(lx: &mut Lexer) bool:
+    return lx.pos >= lx.src.len()
+
+advance(lx: &mut Lexer) u8:
+    if isAtEnd(lx):
+        return 0
+    c: u8 = lx.src[lx.pos]
+    lx.pos += 1
+    if c == 13:
+        if peekAt(lx, 0) == 10:
+            lx.pos += 1
+        lx.line += 1
+        lx.col = 1
+    elif c == 10:
+        lx.line += 1
+        lx.col = 1
+    else:
+        lx.col += 1
+    return c
+
+# Advance one byte and keep it in the current token's text.
+takeChar(lx: &mut Lexer):
+    c: u8 = advance(lx)
+    lx.pool.push(c)
+
+fail(lx: &mut Lexer, msg: string, line: i32, col: i32):
+    if lx.failed:
+        return
+    lx.failed = true
+    lx.errMsg = msg
+    lx.errLine = line
+    lx.errCol = col
+
+addToken(lx: &mut Lexer, kind: u8, line: i32, col: i32):
+    n: usize = lx.pool.len()
+    lx.tokens.push(Token[kind: kind, line: line, col: col, textStart: n, textLen: 0])
+
+addTokenText(lx: &mut Lexer, kind: u8, line: i32, col: i32, text: string):
+    n: usize = lx.pool.len()
+    size: usize = stringLen(text)
+    for i in 0..size:
+        lx.pool.push(text[i])
+    lx.tokens.push(Token[kind: kind, line: line, col: col, textStart: n, textLen: size])
+
+# Finish a token whose text was already collected in the pool starting at `start`.
+finishToken(lx: &mut Lexer, kind: u8, line: i32, col: i32, start: usize):
+    size: usize = lx.pool.len() - start
+    lx.tokens.push(Token[kind: kind, line: line, col: col, textStart: start, textLen: size])
+
+skipComment(lx: &mut Lexer):
+    while !isAtEnd(lx) && peekAt(lx, 0) != 10 && peekAt(lx, 0) != 13:
+        advance(lx)
+
+# Blank and comment-only lines are transparent; indentation is compared once real content is found.
+lexLineStart(lx: &mut Lexer):
+    if !lx.atLineStart:
+        return
+    while true:
+        spaces: i32 = 0
+        while peekAt(lx, 0) == 32:
+            spaces += 1
+            advance(lx)
+        if peekAt(lx, 0) == 9:
+            fail(lx, "tabs are not allowed for indentation", lx.line, lx.col)
+            return
+        # A real NUL byte is not end of input; only isAtEnd() is. peekAt returns 0 for a NUL
+        # too, and returning here without consuming made tokenize() spin forever.
+        if isAtEnd(lx):
+            return
+        if peekAt(lx, 0) == 35:
+            skipComment(lx)
+            if isAtEnd(lx):
+                return
+            if peekAt(lx, 0) == 13 || peekAt(lx, 0) == 10:
+                advance(lx)
+            continue
+        if peekAt(lx, 0) == 10 || peekAt(lx, 0) == 13:
+            advance(lx)
+            continue
+        startLine: i32 = lx.line
+        top: i32 = lx.indents[lx.indents.len() - 1]
+        if spaces > top:
+            lx.indents.push(spaces)
+            addToken(lx, TK_NewlineIndent, startLine, 1)
+        elif spaces < top:
+            while lx.indents.len() > 1 && spaces < lx.indents[lx.indents.len() - 1]:
+                lx.indents.pop()
+                addToken(lx, TK_NewlineDedent, startLine, 1)
+            if spaces != lx.indents[lx.indents.len() - 1]:
+                fail(lx, "inconsistent indentation", startLine, 1)
+                return
+        lx.atLineStart = false
+        return
+
+handleNewline(lx: &mut Lexer):
+    startLine: i32 = lx.line
+    startCol: i32 = lx.col
+    if peekAt(lx, 0) == 13 || peekAt(lx, 0) == 10:
+        advance(lx)
+    addToken(lx, TK_Newline, startLine, startCol)
+    lx.atLineStart = true
+
+scanIdentifierOrKeyword(lx: &mut Lexer):
+    startLine: i32 = lx.line
+    startCol: i32 = lx.col
+    start: usize = lx.pool.len()
+    while !isAtEnd(lx) && (isAlpha(peekAt(lx, 0)) || isDigit(peekAt(lx, 0)) || peekAt(lx, 0) == 95):
+        takeChar(lx)
+    size: usize = lx.pool.len() - start
+    kw: i32 = keywordKind(&lx.pool, start, size)
+    kind: u8 = TK_Identifier
+    if kw >= 0:
+        kind = kw as u8
+    finishToken(lx, kind, startLine, startCol, start)
+
+# Digits with `_` separators: separators are consumed but not kept in the token text.
+scanDigitsWithSeparators(lx: &mut Lexer):
+    while !isAtEnd(lx) && (isDigit(peekAt(lx, 0)) || (peekAt(lx, 0) == 95 && isDigit(peekAt(lx, 1)))):
+        if peekAt(lx, 0) == 95:
+            advance(lx)
+        else:
+            takeChar(lx)
+
+# A number must not run straight into an identifier character or another digit (`1_`, `1__0`, `0xFF_x`,
+# `123abc`): reject it here instead of silently splitting it into a number plus a stray identifier.
+numberTailOk(lx: &mut Lexer) bool:
+    if isAtEnd(lx):
+        return true
+    c: u8 = peekAt(lx, 0)
+    if isAlpha(c) || isDigit(c) || c == 95:
+        fail(lx, "unexpected character in number literal", lx.line, lx.col)
+        return false
+    return true
+
+# True when the (separator-free) float literal text has a leading decimal exponent beyond the double range.
+floatTextOutOfRange(lx: &mut Lexer, start: usize, end: usize) bool:
+    intLen: i64 = 0
+    digitIndex: i64 = 0
+    firstNZ: i64 = -1
+    fracSeen: bool = false
+    expPart: i64 = 0
+    expNeg: bool = false
+    i: usize = start
+    while i < end:
+        c: u8 = lx.pool[i]
+        if isDigit(c):
+            if !fracSeen:
+                intLen = intLen + 1
+            if c != 48 && firstNZ < 0:
+                firstNZ = digitIndex
+            digitIndex = digitIndex + 1
+        else if c == 46:
+            fracSeen = true
+        else if c == 101 || c == 69:
+            i = i + 1
+            if i < end && (lx.pool[i] == 43 || lx.pool[i] == 45):
+                expNeg = lx.pool[i] == 45
+                i = i + 1
+            while i < end:
+                if expPart < 100000:
+                    expPart = expPart * 10 + ((lx.pool[i] as i64) - 48)
+                i = i + 1
+            break
+        i = i + 1
+    if firstNZ < 0:
+        return false
+    e10: i64 = expPart
+    if expNeg:
+        e10 = 0 - expPart
+    leading: i64 = intLen - firstNZ - 1 + e10
+    return leading > 308 || leading < -324
+
+scanNumber(lx: &mut Lexer):
+    startLine: i32 = lx.line
+    startCol: i32 = lx.col
+    start: usize = lx.pool.len()
+    if peekAt(lx, 0) == 48 && (peekAt(lx, 1) == 120 || peekAt(lx, 1) == 88):
+        takeChar(lx)
+        takeChar(lx)
+        digits: usize = lx.pool.len()
+        while !isAtEnd(lx) && (isXDigit(peekAt(lx, 0)) || (peekAt(lx, 0) == 95 && isXDigit(peekAt(lx, 1)))):
+            if peekAt(lx, 0) == 95:
+                advance(lx)
+            else:
+                takeChar(lx)
+        if lx.pool.len() == digits:
+            fail(lx, "expected hexadecimal digits after 0x", startLine, startCol)
+            return
+        if !numberTailOk(lx):
+            return
+        finishToken(lx, TK_IntLiteral, startLine, startCol, start)
+        return
+    if peekAt(lx, 0) == 48 && (peekAt(lx, 1) == 98 || peekAt(lx, 1) == 66):
+        takeChar(lx)
+        takeChar(lx)
+        digits: usize = lx.pool.len()
+        while !isAtEnd(lx) && (peekAt(lx, 0) == 48 || peekAt(lx, 0) == 49 || (peekAt(lx, 0) == 95 && (peekAt(lx, 1) == 48 || peekAt(lx, 1) == 49))):
+            if peekAt(lx, 0) == 95:
+                advance(lx)
+            else:
+                takeChar(lx)
+        if lx.pool.len() == digits:
+            fail(lx, "expected binary digits after 0b", startLine, startCol)
+            return
+        if !numberTailOk(lx):
+            return
+        finishToken(lx, TK_IntLiteral, startLine, startCol, start)
+        return
+    scanDigitsWithSeparators(lx)
+    isFloat: bool = false
+    if peekAt(lx, 0) == 46 && isDigit(peekAt(lx, 1)):
+        isFloat = true
+        takeChar(lx)
+        scanDigitsWithSeparators(lx)
+    if peekAt(lx, 0) == 101 || peekAt(lx, 0) == 69:
+        isFloat = true
+        takeChar(lx)
+        if peekAt(lx, 0) == 43 || peekAt(lx, 0) == 45:
+            takeChar(lx)
+        if !isDigit(peekAt(lx, 0)):
+            fail(lx, "malformed floating-point exponent", lx.line, lx.col)
+            return
+        while !isAtEnd(lx) && (isDigit(peekAt(lx, 0)) || (peekAt(lx, 0) == 95 && isDigit(peekAt(lx, 1)))):
+            if peekAt(lx, 0) == 95:
+                advance(lx)
+            else:
+                takeChar(lx)
+    if !numberTailOk(lx):
+        return
+    kind: u8 = TK_IntLiteral
+    if isFloat:
+        if floatTextOutOfRange(lx, start, lx.pool.len()):
+            fail(lx, "floating-point literal is out of range", startLine, startCol)
+            return
+        kind = TK_FloatLiteral
+    finishToken(lx, kind, startLine, startCol, start)
+
+scanString(lx: &mut Lexer):
+    startLine: i32 = lx.line
+    startCol: i32 = lx.col
+    advance(lx)
+    start: usize = lx.pool.len()
+    while !isAtEnd(lx) && peekAt(lx, 0) != 34:
+        if peekAt(lx, 0) == 10 || peekAt(lx, 0) == 13:
+            fail(lx, "newline in string literal", lx.line, lx.col)
+            return
+        if peekAt(lx, 0) != 92:
+            takeChar(lx)
+            continue
+        advance(lx)
+        if isAtEnd(lx):
+            fail(lx, "unterminated escape sequence", lx.line, lx.col)
+            return
+        e: u8 = peekAt(lx, 0)
+        if e == 110:
+            advance(lx)
+            lx.pool.push(10)
+        elif e == 114:
+            advance(lx)
+            lx.pool.push(13)
+        elif e == 116:
+            advance(lx)
+            lx.pool.push(9)
+        elif e == 34:
+            advance(lx)
+            lx.pool.push(34)
+        elif e == 92:
+            advance(lx)
+            lx.pool.push(92)
+        else:
+            fail(lx, "unknown string escape", lx.line, lx.col)
+            return
+    if isAtEnd(lx):
+        fail(lx, "unterminated string literal", startLine, startCol)
+        return
+    advance(lx)
+    finishToken(lx, TK_StringLiteral, startLine, startCol, start)
+
+# `base` / `withEq`: operator that may be followed by '=' to form a compound assignment.
+scanOperator(lx: &mut Lexer, c: u8, line: i32, col: i32):
+    if c == 40:
+        addTokenText(lx, TK_LParen, line, col, "(")
+    elif c == 41:
+        addTokenText(lx, TK_RParen, line, col, ")")
+    elif c == 91:
+        addTokenText(lx, TK_LBracket, line, col, "[")
+    elif c == 93:
+        addTokenText(lx, TK_RBracket, line, col, "]")
+    elif c == 123:
+        addTokenText(lx, TK_LBrace, line, col, "{")
+    elif c == 125:
+        addTokenText(lx, TK_RBrace, line, col, "}")
+    elif c == 58:
+        addTokenText(lx, TK_Colon, line, col, ":")
+    elif c == 44:
+        addTokenText(lx, TK_Comma, line, col, ",")
+    elif c == 46:
+        if peekAt(lx, 0) == 46:
+            advance(lx)
+            if peekAt(lx, 0) == 61:
+                advance(lx)
+                addTokenText(lx, TK_DotDotEq, line, col, "..=")
+            else:
+                addTokenText(lx, TK_DotDot, line, col, "..")
+        else:
+            addTokenText(lx, TK_Dot, line, col, ".")
+    elif c == 63:
+        addTokenText(lx, TK_Question, line, col, "?")
+    elif c == 43:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "+=")
+        else:
+            addTokenText(lx, TK_Plus, line, col, "+")
+    elif c == 42:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "*=")
+        else:
+            addTokenText(lx, TK_Star, line, col, "*")
+    elif c == 47:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "/=")
+        else:
+            addTokenText(lx, TK_Slash, line, col, "/")
+    elif c == 37:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "%=")
+        else:
+            addTokenText(lx, TK_Percent, line, col, "%")
+    elif c == 124:
+        if peekAt(lx, 0) == 124:
+            advance(lx)
+            addTokenText(lx, TK_OrOr, line, col, "||")
+        elif peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "|=")
+        else:
+            addTokenText(lx, TK_Pipe, line, col, "|")
+    elif c == 94:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "^=")
+        else:
+            addTokenText(lx, TK_Caret, line, col, "^")
+    elif c == 126:
+        addTokenText(lx, TK_Tilde, line, col, "~")
+    elif c == 38:
+        if peekAt(lx, 0) == 38:
+            advance(lx)
+            addTokenText(lx, TK_AndAnd, line, col, "&&")
+        elif peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "&=")
+        else:
+            addTokenText(lx, TK_Ampersand, line, col, "&")
+    elif c == 33:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_NotEq, line, col, "!=")
+        else:
+            addTokenText(lx, TK_Bang, line, col, "!")
+    elif c == 61:
+        if peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_EqEq, line, col, "==")
+        else:
+            addTokenText(lx, TK_Equals, line, col, "=")
+    elif c == 60:
+        if peekAt(lx, 0) == 60:
+            advance(lx)
+            if peekAt(lx, 0) == 61:
+                advance(lx)
+                addTokenText(lx, TK_CompoundAssign, line, col, "<<=")
+            else:
+                addTokenText(lx, TK_ShiftLeft, line, col, "<<")
+        elif peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_LessEq, line, col, "<=")
+        else:
+            addTokenText(lx, TK_Less, line, col, "<")
+    elif c == 62:
+        if peekAt(lx, 0) == 62:
+            advance(lx)
+            if peekAt(lx, 0) == 61:
+                advance(lx)
+                addTokenText(lx, TK_CompoundAssign, line, col, ">>=")
+            else:
+                addTokenText(lx, TK_ShiftRight, line, col, ">>")
+        elif peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_GreaterEq, line, col, ">=")
+        else:
+            addTokenText(lx, TK_Greater, line, col, ">")
+    elif c == 45:
+        if peekAt(lx, 0) == 62:
+            advance(lx)
+            addTokenText(lx, TK_Arrow, line, col, "->")
+        elif peekAt(lx, 0) == 61:
+            advance(lx)
+            addTokenText(lx, TK_CompoundAssign, line, col, "-=")
+        else:
+            addTokenText(lx, TK_Minus, line, col, "-")
+    else:
+        fail(lx, "unexpected character", line, col)
+        lx.errChar = c
+        lx.errHasChar = true
+
+scanToken(lx: &mut Lexer):
+    lexLineStart(lx)
+    if isAtEnd(lx) || lx.failed:
+        return
+    if lx.atLineStart:
+        return
+    while !isAtEnd(lx) && (peekAt(lx, 0) == 32 || peekAt(lx, 0) == 9):
+        advance(lx)
+    if isAtEnd(lx):
+        return
+    if peekAt(lx, 0) == 35:
+        skipComment(lx)
+        if !isAtEnd(lx):
+            handleNewline(lx)
+        return
+    if peekAt(lx, 0) == 10 || peekAt(lx, 0) == 13:
+        handleNewline(lx)
+        return
+    startLine: i32 = lx.line
+    startCol: i32 = lx.col
+    c: u8 = peekAt(lx, 0)
+    if isAlpha(c) || c == 95:
+        scanIdentifierOrKeyword(lx)
+        return
+    if isDigit(c):
+        scanNumber(lx)
+        return
+    if c == 34:
+        scanString(lx)
+        return
+    advance(lx)
+    scanOperator(lx, c, startLine, startCol)
+
+tokenize(lx: &mut Lexer):
+    while !isAtEnd(lx) && !lx.failed:
+        before: usize = lx.pos
+        scanToken(lx)
+        # Every scan must consume input; if one does not, fail closed instead of spinning.
+        if lx.pos == before && !isAtEnd(lx) && !lx.failed:
+            fail(lx, "internal lexer error: no progress", lx.line, lx.col)
+    if lx.failed:
+        return
+    eofLine: i32 = lx.line
+    eofCol: i32 = lx.col
+    while lx.indents.len() > 1:
+        lx.indents.pop()
+        addToken(lx, TK_NewlineDedent, eofLine, eofCol)
+    addToken(lx, TK_EOFToken, lx.line, lx.col)

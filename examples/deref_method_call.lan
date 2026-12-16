@@ -1,0 +1,14 @@
+main() i32:
+    unsafe:
+        base: *mut u8 = allocAligned(32, 16)
+        i: i64 = 0
+        while i < 16:
+            *(base.add(i as isize)) = (i * 3) as u8
+            i = i + 1
+        total: i64 = 0
+        i = 0
+        while i < 16:
+            total = total + (*(base.add(i as isize))) as i64
+            i = i + 1
+        deallocAligned(base)
+        return total as i32

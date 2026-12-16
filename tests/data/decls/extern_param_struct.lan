@@ -1,0 +1,2 @@
+P[x: i32]
+extern take(p: P) i32

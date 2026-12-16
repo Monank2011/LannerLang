@@ -1,0 +1,9 @@
+OwnerBox[items: []i32, count: i32]
+
+consumeItems(items: []i32) void:
+    return
+
+main() i32:
+    box: OwnerBox = OwnerBox[items: [1, 2], count: 7]
+    consumeItems(box.items)
+    return box.count

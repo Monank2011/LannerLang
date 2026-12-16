@@ -1,0 +1,9 @@
+main() i32:
+    xs: []i32 = [1, 2, 3, 4, 5]
+    lo: u64 = 1
+    hi: u64 = 3
+    w: View[i32] = xs[lo:hi]
+    print(w[0])
+    u: View[i32] = xs[0:2]
+    print(u[1])
+    return 0

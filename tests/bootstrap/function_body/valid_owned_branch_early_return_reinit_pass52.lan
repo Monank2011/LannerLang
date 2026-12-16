@@ -1,0 +1,12 @@
+consume(values: []i32) void:
+    return
+
+select(flag: bool) i32:
+    values: []i32 = [7]
+    if flag:
+        consume(values)
+        return 9
+    return values.len() as i32
+
+main() i32:
+    return select(false) + select(true)

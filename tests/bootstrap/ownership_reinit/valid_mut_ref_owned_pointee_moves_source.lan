@@ -1,0 +1,9 @@
+read_first(values: &[]i32) i32:
+    return values[0]
+
+main() i32:
+    destination: []i32 = [1, 2]
+    source: []i32 = [5, 6]
+    reference: &mut []i32 = &mut destination
+    reference = source
+    return read_first(reference)

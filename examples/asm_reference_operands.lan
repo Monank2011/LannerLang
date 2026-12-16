@@ -1,0 +1,25 @@
+# Inline asm operands that pass addresses: a bare `&mut` integer reference, a bare `&mut` float
+# reference, an inline `&mut` integer local, and an inline `&mut` field. Each write must land,
+# so the exit code is 63 only when every asm store reached its place.
+Pair[a:i64, b:i64]
+
+setInt(v: &mut i64) void:
+    unsafe:
+        asm("movq $$21, ($0)", "r,~{memory}", v)
+
+zeroFloat(v: &mut f64) void:
+    unsafe:
+        asm("movq $$0, ($0)", "r,~{memory}", v)
+
+main() i32:
+    x:i64=0
+    setInt(&mut x)
+    y:i64=0
+    unsafe:
+        asm("movq $$21, ($0)", "r,~{memory}", &mut y)
+    p:Pair=Pair[a:1,b:2]
+    unsafe:
+        asm("movq $$21, ($0)", "r,~{memory}", &mut p.b)
+    f:f64=7.5
+    zeroFloat(&mut f)
+    return (x + y + p.b + (f as i64)) as i32

@@ -1,0 +1,8 @@
+choose(flag: bool) i32:
+    if flag:
+        return 10
+    else:
+        return 20
+
+main() i32:
+    return choose(true) - 10

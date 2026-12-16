@@ -1,0 +1,7 @@
+main() i32:
+    arena: Arena = Arena.create(64)
+    xs: []i32 = [1, 2] in arena
+    borrowed: View[i32] = xs[:]
+    result: Result[View[i32], i32] = Ok(borrowed)
+    take result is Ok(view) -> return view.len() as i32
+    return 0

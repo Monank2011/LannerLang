@@ -1,0 +1,5 @@
+f(xs: &mut []i32) void:
+    xs.push(1)
+
+main() i32:
+    return 0

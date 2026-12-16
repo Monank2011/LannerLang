@@ -1,0 +1,26 @@
+import "counter.lan" as counter
+import "other.lan" as other
+
+# Local name that clashes with nothing global: namespaces keep both `size`s apart.
+size(x: i32) i32:
+    return x + 1
+
+main() i32:
+    c: counter.Counter = counter.make(3)
+    counter.bump(&mut c, counter.Mode.Up)
+    counter.bump(&mut c, counter.Mode.Up)
+    counter.size(&c) != 6 -> return 1
+    counter.bump(&mut c, counter.Mode.Down) != 3 -> return 2
+    counter.reset(&mut c)
+    counter.size(&c) != 0 -> return 3
+    counter.LIMIT != 100 -> return 4
+
+    o: other.Counter = other.make()
+    other.size(&o) != 7000 -> return 5
+    other.reset(&mut o)
+    other.size(&o) != 99000 -> return 6
+
+    size(1) != 2 -> return 7                  # the global `size` is still its own function
+    d = counter.Counter[size: 11, step: 1]    # qualified struct literal
+    d.size != 11 -> return 8
+    return 0

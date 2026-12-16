@@ -1,0 +1,4 @@
+main() i32:
+    r: i32 = (2 ^ 5)
+    print(r)
+    return 0

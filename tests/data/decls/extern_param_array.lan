@@ -1,0 +1,1 @@
+extern take(p: []i32) i32

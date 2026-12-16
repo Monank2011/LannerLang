@@ -1,0 +1,23 @@
+packed P[a: u8, b: [4]u32]
+static threadLocal mut align(16) section "data" tbl: [N]u8 = [1, 2, 3]
+extern static mut threadLocal errno: i32
+extern unsafe malloc(n: usize) *mut u8
+enum E:
+    A
+    B = 5
+    C
+unsafe f(cb: unsafe fn(i32, &mut u8) bool, p: *u8, q: &mut []P?) Result[i32, string]:
+    r = &raw x
+    s = &mut y
+    t = -~!+z
+    u = Ok(1)
+    v = Err("bad")
+    w = x as u64 in arena
+    y = a is Ok(v)
+    z = P[a: 1, b: [1, 2]]
+    k = []u8
+    n = none
+    m = null
+    unsafe:
+        x -> return
+    return u

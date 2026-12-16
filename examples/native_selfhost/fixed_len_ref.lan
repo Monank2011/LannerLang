@@ -1,0 +1,6 @@
+count(xs: &[5]i32) i32:
+    return xs.len() as i32
+
+main() i32:
+    a: [5]i32 = [1, 2, 3, 4, 5]
+    return count(&a)

@@ -1,0 +1,15 @@
+main() i32:
+    sock: Socket = Net.udpOpen()
+    Net.setNonblocking(sock, true)
+    buf: *mut u8 = null
+    unsafe:
+        buf = stackAlloc(8, 8)
+        unalignedStore(buf, 90)
+        echo: u8 = unalignedLoad(buf)
+        if echo != 90:
+            return 1
+    got: isize = Net.udpRecv(sock, buf, 1)
+    Net.close(sock)
+    if got == -1:
+        return 42
+    return 2

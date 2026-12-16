@@ -1,14 +1,11 @@
 #include "driver/compiler_driver.hpp"
 #include "codegen/llvm_codegen.hpp"
 #include "diagnostics/diagnostic.hpp"
-#if LANNER_ENABLE_LEGACY_HIR
-#include "ir/hir.hpp"
-#include "ir/hir_lowerer.hpp"
-#include "ir/hir_llvm_codegen.hpp"
-#include "ir/hir_optimizer.hpp"
-#endif
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
+#include "parser/ast_dump.hpp"
+#include "sema/comptime_dump.hpp"
+#include "sema/decl_dump.hpp"
 #include "sema/symbol_table.hpp"
 #include "sema/typechecker.hpp"
 #include <fstream>
@@ -16,6 +13,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 static void usage() {
     std::cerr
@@ -57,30 +57,22 @@ static void usage() {
         << "\noptimization:\n"
         << "  -O0 -O1 -O2 -O3                 LLVM optimization level (default O2)\n"
         << "  --link <arg>                     pass a library/object/linker argument to final clang link\n"
-        << "\nIR inspection:\n"
-        << "  --emit-hir --emit-llvm-hir\n"
-        << "  --emit-opt-hir --emit-opt-llvm-hir\n"
         << "\nbackend:\n"
-        << "  --backend=auto                 native LLVM backend (default)\n"
-        << "  --backend=hir                  legacy bootstrap backend (if enabled)\n"
-        << "  --backend=llvm                 use legacy direct LLVM backend\n";
+        << "  --backend=auto                 select the native LLVM backend (default)\n"
+        << "  --backend=llvm                 use the native LLVM backend explicitly\n";
 }
 
 static bool looksLikeMode(const std::string& arg) {
     return arg == "--check" || arg == "--emit-llvm" || arg == "--emit-object" ||
-           arg == "--emit-asm" || arg == "--run" || arg == "--script" || arg == "--emit-hir" ||
-           arg == "--emit-llvm-hir" || arg == "--emit-opt-hir" || arg == "--emit-opt-llvm-hir";
+           arg == "--emit-asm" || arg == "--run" || arg == "--script" ||
+           arg == "--dump-tokens" || arg == "--dump-ast" || arg == "--dump-comptime" || arg == "--dump-decls" || arg == "--expand-imports";
 }
 
-static bool parseBackend(const std::string& arg, BackendKind& backend) {
+static bool parseBackend(const std::string& arg) {
     constexpr const char* prefix = "--backend=";
     if (arg.rfind(prefix, 0) != 0) return false;
     const std::string value = arg.substr(10);
-    if (value == "auto") backend = BackendKind::Auto;
-    else if (value == "hir") backend = BackendKind::HIR;
-    else if (value == "llvm") backend = BackendKind::LLVM;
-    else return false;
-    return true;
+    return value == "auto" || value == "llvm";
 }
 
 static bool parseOptimization(const std::string& arg, int& level) {
@@ -98,6 +90,20 @@ static std::string readFile(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__linux__) || defined(__APPLE__)
+    // The parser, checker and AST destructor recurse once per expression level. A long left-associative
+    // chain (for example 200,000 `+ 1` terms) needs more than the default 8 MB stack before the nesting limit
+    // reports it, so raise the soft limit toward 64 MB, as the native driver does. Best effort: a failed
+    // call leaves the default in place.
+    {
+        rlimit rl{};
+        const rlim_t want = static_cast<rlim_t>(64) * 1024 * 1024;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+            rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want) ? want : rl.rlim_max;
+            setrlimit(RLIMIT_STACK, &rl);
+        }
+    }
+#endif
     if (argc < 2) {
         usage();
         return 2;
@@ -108,7 +114,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::string(argv[1]) == "--version") {
-        std::cout << "Lanner 3.0.0 (native LLVM production backend; C++ bootstrap frontend)\n";
+        std::cout << "Lanner 4.0.0 (native LLVM backend; C++ production frontend)\n";
         return 0;
     }
 
@@ -202,7 +208,7 @@ int main(int argc, char** argv) {
             options.linkArgs.push_back(argv[++i]);
             continue;
         }
-        if (parseBackend(arg, options.backend)) continue;
+        if (parseBackend(arg)) continue;
         if (looksLikeMode(arg)) {
             if (!modeName.empty() && modeName != "build") {
                 std::cerr << "lanner: choose only one compilation mode\n";
@@ -228,6 +234,88 @@ int main(int argc, char** argv) {
     if (options.mode == BuildMode::GenerateAndroidProject || options.mode == BuildMode::GenerateIOSProject || options.mode == BuildMode::GenerateGameProject) {
         return CompilerDriver{}.run(options);
     }
+    if (modeName == "--expand-imports") {
+        // Prints the flattened source (imports included, namespaces resolved).
+        try {
+            std::cout << CompilerDriver::loadModuleSource(options.inputPath);
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "lanner: " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (modeName == "--dump-comptime") {
+        // Reference comptime-evaluator dump used to differential-test the Lanner-written evaluator.
+        try {
+            const std::string source = readFile(options.inputPath);
+            Lexer lexer(source);
+            Parser parser(lexer.tokenize());
+            bool failed = false;
+            std::cout << dumpComptime(parser.parseProgram(), failed);
+            return failed ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::cout << "ERROR " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (modeName == "--dump-decls") {
+        // Reference declaration-level typechecker dump used to differential-test the Lanner-written one.
+        try {
+            const std::string source = readFile(options.inputPath);
+            Lexer lexer(source);
+            Parser parser(lexer.tokenize());
+            Program program = parser.parseProgram();
+            bool failed = false;
+            std::cout << dumpDecls(program, failed);
+            return failed ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::cout << "ERROR " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (modeName == "--dump-ast") {
+        // Reference AST dump used to differential-test the Lanner-written parser.
+        try {
+            const std::string source = readFile(options.inputPath);
+            Lexer lexer(source);
+            Parser parser(lexer.tokenize());
+            std::cout << dumpProgramAst(parser.parseProgram());
+            return 0;
+        } catch (const std::exception& e) {
+            std::cout << "ERROR " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (modeName == "--dump-tokens") {
+        // Reference token dump used to differential-test the Lanner-written lexer.
+        // Format: LINE:COL Name "escaped lexeme", or `ERROR <message>` and exit 1.
+        try {
+            const std::string source = readFile(options.inputPath);
+            Lexer lexer(source);
+            const auto tokens = lexer.tokenize();
+            std::string out;
+            for (const auto& t : tokens) {
+                out += std::to_string(t.line) + ":" + std::to_string(t.column) + " " + tokenTypeName(t.type) + " \"";
+                for (const unsigned char ch : t.lexeme) {
+                    if (ch == '\n') out += "\\n";
+                    else if (ch == '\r') out += "\\r";
+                    else if (ch == '\t') out += "\\t";
+                    else if (ch == '\\') out += "\\\\";
+                    else if (ch == '"') out += "\\\"";
+                    else if (ch < 32 || ch > 126) {
+                        static const char* hex = "0123456789abcdef";
+                        out += "\\x"; out += hex[ch >> 4]; out += hex[ch & 15];
+                    } else out += static_cast<char>(ch);
+                }
+                out += "\"\n";
+            }
+            std::cout << out;
+            return 0;
+        } catch (const std::exception& e) {
+            std::cout << "ERROR " << e.what() << "\n";
+            return 1;
+        }
+    }
     if (modeName == "--check" || modeName == "--run" || modeName == "--script" || modeName == "build" ||
         modeName == "--emit-llvm" || modeName == "--emit-object" || modeName == "--emit-asm") {
         if (modeName == "--check") options.mode = BuildMode::Check;
@@ -249,33 +337,16 @@ int main(int argc, char** argv) {
         TypeChecker checker(symbols);
         checker.checkProgram(program);
 
-#if LANNER_ENABLE_LEGACY_HIR
-        lanner::hir::Lowerer lowerer;
-        lanner::hir::Module module = lowerer.lowerProgram(program);
-        const bool optimized = modeName == "--emit-opt-hir" || modeName == "--emit-opt-llvm-hir";
-        if (optimized) lanner::hir::optimize(module, lanner::hir::OptimizationLevel::O2);
-
-        if (modeName == "--emit-hir" || modeName == "--emit-opt-hir") {
-            std::cout << lanner::hir::print(module);
-        } else {
-            lanner::hir::LLVMCodegen codegen;
-            std::cout << codegen.generate(module);
-        }
-        return 0;
-#else
-        if (modeName == "--emit-hir" || modeName == "--emit-opt-hir" || modeName == "--emit-llvm-hir" || modeName == "--emit-opt-llvm-hir") {
-            std::cerr << "legacy HIR inspection is disabled in the production compiler; rebuild with LANNER_ENABLE_LEGACY_HIR=ON" << std::endl;
-            return 2;
-        }
         LLVMCodeGenerator codegen;
         std::cout << codegen.generate(program);
         return 0;
-#endif
     } catch (const std::exception& e) {
         const std::string source = [&]() {
             try { return readFile(options.inputPath); }
             catch (...) { return std::string{}; }
         }();
+        // Same machine-readable rejection contract as the driver modes and the dump modes.
+        std::cout << "ERROR " << e.what() << std::endl;
         const auto parsed = lanner::diagnostics::parseErrorMessage(e.what());
         std::cerr << lanner::diagnostics::render(parsed, options.inputPath, source);
         return 1;

@@ -1,0 +1,9 @@
+Owner[data: []i32, arena: Arena, marker: i32]
+
+consume(values: []i32) void:
+    return
+
+main() i32:
+    owner = Owner[data: [4, 5], arena: Arena.create(64), marker: 9]
+    consume(owner.data)
+    trap()

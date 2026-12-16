@@ -1,0 +1,15 @@
+# Pass 99 unit-boundary fixture: one consumed RootFlat99 payload owns three arrays.
+# BodyGuard currently predicts one top-level payload DROP obligation; runtime frees three
+# separate backing allocations. These are distinct units, and this fixture must not be reported
+# as recursive prediction/runtime parity until per-field drop expansion is implemented.
+RootFlat99[left: []i32, middle: []i32, right: []i32, marker: i32]
+
+dropFlatOwner99() i32:
+    result: Result[RootFlat99, i32] = Ok(RootFlat99[left: [1, 2], middle: [3, 4], right: [5, 6], marker: 10])
+    take result is Ok(owner) -> return owner.marker
+    return 17
+
+main() i32:
+    selected: i32 = dropFlatOwner99()
+    printInt(selected as i64)
+    return 0

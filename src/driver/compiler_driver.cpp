@@ -1,11 +1,6 @@
 #include "compiler_driver.hpp"
+#include "module_namespaces.hpp"
 #include "../codegen/llvm_codegen.hpp"
-#if LANNER_ENABLE_LEGACY_HIR
-#include "../ir/hir.hpp"
-#include "../ir/hir_lowerer.hpp"
-#include "../ir/hir_llvm_codegen.hpp"
-#include "../ir/hir_optimizer.hpp"
-#endif
 #include "../diagnostics/diagnostic.hpp"
 #include "../lexer/lexer.hpp"
 #include "../parser/parser.hpp"
@@ -20,6 +15,7 @@
 #include <filesystem>
 #include <regex>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -86,6 +82,20 @@ std::string clangTargetTriple(const std::string& executable) {
     target.erase(std::remove(target.begin(), target.end(), '\n'), target.end());
     target.erase(std::remove(target.begin(), target.end(), '\r'), target.end());
     return target;
+}
+
+// Windows PE binaries default to a 1 MiB stack reserve, which is too small for deeply
+// recursive checking and emission (about 4-8 MiB of stack). Linux and macOS raise the
+// soft stack limit at runtime in the drivers; on Windows the reserve must be fixed at
+// link time. 64 MiB matches the limit the drivers raise to elsewhere. MSVC-target
+// toolchains (link.exe/lld-link) take /STACK:bytes; MinGW/GNU-style linkers take
+// --stack bytes. Anything that does not target Windows gets no extra flag.
+std::vector<std::string> windowsStackReserveFlags(const std::string& effectiveTriple) {
+    std::string lower = effectiveTriple;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("windows") == std::string::npos) return {};
+    if (lower.find("msvc") != std::string::npos) return {"-Wl,/STACK:67108864"};
+    return {"-Wl,--stack,67108864"};
 }
 
 std::string webJSPathFor(const std::string& wasmPath) {
@@ -268,9 +278,14 @@ std::string CompilerDriver::readFile(const std::string& path) {
 std::string CompilerDriver::loadModuleSource(const std::string& path) {
     std::set<std::filesystem::path> loaded;
     std::vector<std::filesystem::path> stack;
+    std::map<std::filesystem::path, ModuleInfo> infoByFile;
     const auto root = std::filesystem::absolute(std::filesystem::path(path)).lexically_normal();
 
-    std::function<std::string(const std::filesystem::path&)> load = [&](const std::filesystem::path& file) -> std::string {
+    // `import "file.lan"` includes a file into the global namespace (unchanged behavior).
+    // `import "file.lan" as alias` (Lanner 4.0.0) gives it its own namespace: its top-level names
+    // become `alias__name`, and `alias.name` in importing files refers to them.
+    std::function<std::string(const std::filesystem::path&, const std::string&)> load =
+        [&](const std::filesystem::path& file, const std::string& alias) -> std::string {
         const auto canonical = std::filesystem::absolute(file).lexically_normal();
         if (std::find(stack.begin(), stack.end(), canonical) != stack.end()) {
             std::ostringstream chain;
@@ -286,37 +301,68 @@ std::string CompilerDriver::loadModuleSource(const std::string& path) {
         stack.push_back(canonical);
         loaded.insert(canonical);
 
-        std::ostringstream out;
-        std::istringstream input(src);
-        std::string line;
-        while (std::getline(input, line)) {
-            const auto first = line.find_first_not_of(" \t");
-            const bool topLevel = first == std::string::npos || first == 0;
-            if (topLevel) {
-                static const std::regex importRe(R"(^import[ \t]+\"([^\"]+)\"[ \t]*(?:#.*)?$)");
-                std::smatch match;
-                if (std::regex_match(line, match, importRe)) {
-                    std::filesystem::path dep(match[1].str());
-                    if (dep.extension().empty()) dep += ".lan";
-                    if (dep.is_relative()) dep = canonical.parent_path() / dep;
-                    out << load(dep.lexically_normal());
-                    out << "\n";
-                    continue;
-                }
-                // An indented import is not matched here.  Imports are deliberately
-                // top-level-only so the module graph stays static and deterministic.
-                if (first == std::string::npos) {
-                    out << '\n';
-                    continue;
-                }
+        std::vector<std::string> lines;
+        {
+            std::istringstream input(src);
+            std::string line;
+            while (std::getline(input, line)) lines.push_back(line);
+        }
+
+        // Phase 1: expand this file's imports (learning each module's exports).
+        static const std::regex importRe(
+            R"(^import[ \t]+\"([^\"]+)\"(?:[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*))?[ \t]*(?:#.*)?$)");
+        std::map<std::size_t, std::string> importedText;
+        std::map<std::string, ModuleInfo> aliases;
+        std::vector<std::string> analysis = lines;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto first = lines[i].find_first_not_of(" \t");
+            // Imports are deliberately top-level-only so the module graph stays static.
+            if (first != 0) continue;
+            std::smatch match;
+            if (!std::regex_match(lines[i], match, importRe)) continue;
+            std::filesystem::path dep(match[1].str());
+            if (dep.extension().empty()) dep += ".lan";
+            if (dep.is_relative()) dep = canonical.parent_path() / dep;
+            dep = dep.lexically_normal();
+            const std::string depAlias = match[2].matched ? match[2].str() : std::string();
+            importedText[i] = load(dep, depAlias);
+            if (!depAlias.empty()) {
+                const auto info = infoByFile.find(std::filesystem::absolute(dep).lexically_normal());
+                if (info != infoByFile.end()) aliases[depAlias] = info->second;
             }
-            out << line << '\n';
+            analysis[i].clear();
+        }
+
+        // Phase 2: namespace this file's own text (a no-op unless it is aliased or uses aliases).
+        std::string analysisText;
+        for (const auto& l : analysis) { analysisText += l; analysisText += '\n'; }
+        ModuleInfo info;
+        info.prefix = alias.empty() ? std::string() : alias + "__";
+        info.names = collectDeclaredNames(analysisText);
+        infoByFile[canonical] = info;
+        const std::string rewritten = rewriteModuleSource(analysisText, info.names, info.prefix, aliases);
+        std::vector<std::string> rewrittenLines;
+        {
+            std::istringstream input(rewritten);
+            std::string line;
+            while (std::getline(input, line)) rewrittenLines.push_back(line);
+        }
+        rewrittenLines.resize(lines.size());
+
+        std::ostringstream out;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto imported = importedText.find(i);
+            if (imported != importedText.end()) {
+                out << imported->second << "\n";
+                continue;
+            }
+            out << rewrittenLines[i] << '\n';
         }
         stack.pop_back();
         return out.str();
     };
 
-    return load(root);
+    return load(root, std::string());
 }
 
 std::string CompilerDriver::quoteShellArg(const std::string& value) {
@@ -377,36 +423,9 @@ bool CompilerDriver::hasMain(const Program& program) {
     return false;
 }
 
-std::string CompilerDriver::generateLLVM(const Program& program, BackendKind backend, int optimizationLevel, BackendKind& usedBackend, bool includeRuntime, const std::string& targetTriple, bool internalizeFunctions) {
-#if !LANNER_ENABLE_LEGACY_HIR
-    (void)optimizationLevel;
-    (void)includeRuntime;
-    (void)targetTriple;
-#endif
-    // Native LLVM is now the production backend.  HIR remains only as an
-    // explicitly gated bootstrap/research path while the Lanner-written
-    // compiler is brought to feature parity.  Production `auto` never
-    // silently falls back to HIR.
-    if (backend == BackendKind::HIR) {
-#if LANNER_ENABLE_LEGACY_HIR
-        lanner::hir::Lowerer lowerer;
-        lanner::hir::Module module = lowerer.lowerProgram(program);
-        if (optimizationLevel > 0) {
-            const auto level = optimizationLevel >= 2 ? lanner::hir::OptimizationLevel::O2
-                                                      : lanner::hir::OptimizationLevel::O1;
-            lanner::hir::optimize(module, level);
-        }
-        lanner::hir::LLVMCodegen codegen;
-        usedBackend = BackendKind::HIR;
-        return codegen.generate(module);
-#else
-        throw std::runtime_error("legacy HIR backend is disabled; use --backend=llvm");
-#endif
-    }
-
+std::string CompilerDriver::generateLLVM(const Program& program, bool includeRuntime, const std::string& targetTriple, bool internalizeFunctions) {
     LLVMCodeGenerator codegen;
     codegen.setInternalizeFunctions(internalizeFunctions);
-    usedBackend = BackendKind::LLVM;
     return codegen.generate(program, includeRuntime, targetTriple);
 }
 
@@ -443,6 +462,13 @@ int CompilerDriver::run(const CompilerOptions& options) {
             throw std::runtime_error("--web produces a WebAssembly module; do not combine it with --emit-object or --emit-asm");
         }
         source = loadModuleSource(options.inputPath);
+        // A NUL byte in the source cannot be part of any Lanner token; string data
+        // would be silently truncated at it by C-string APIs. Reject it up front,
+        // with the same message the native core prints, so both frontends agree.
+        if (source.find('\0') != std::string::npos) {
+            std::cout << "lanner: source contains a NUL byte" << std::endl;
+            return 1;
+        }
         Lexer lexer(source);
         Parser parser(lexer.tokenize());
         Program program = parser.parseProgram();
@@ -480,14 +506,13 @@ int CompilerDriver::run(const CompilerOptions& options) {
             }
         }
 
-        BackendKind usedBackend = BackendKind::Auto;
-        // Lanner 3.0.0: whole-program executables get internal linkage so LLVM can do
+        // Lanner 4.0.0: whole-program executables get internal linkage so LLVM can do
         // interprocedural optimization. Object/library/web/freestanding builds, and any
         // build that links foreign objects (which may call Lanner symbols by name),
         // keep external symbols.
         const bool internalize = executableMode && !options.noRuntime && !options.freestanding && !options.web &&
                                  !options.keepSymbols && options.linkArgs.empty() && options.optimizationLevel > 0;
-        const std::string llvm = generateLLVM(program, options.backend, options.optimizationLevel, usedBackend, !options.noRuntime, options.targetTriple, internalize);
+        const std::string llvm = generateLLVM(program, !options.noRuntime, options.targetTriple, internalize);
 
         if (options.mode == BuildMode::EmitLLVM) {
             const std::string output = options.outputPath;
@@ -621,6 +646,13 @@ int CompilerDriver::run(const CompilerOptions& options) {
             if (!options.linkerScript.empty()) command.push_back("-Wl,-T," + options.linkerScript);
             command.push_back("-o");
             command.push_back(output);
+            // Reserve enough stack for deep recursion in linked Windows programs (native
+            // or cross-compiled); other platforms size the stack at run time.
+            if (!options.web) {
+                std::string effectiveTriple = options.targetTriple;
+                if (effectiveTriple.empty()) effectiveTriple = clangTargetTriple(compiler);
+                for (const auto& flag : windowsStackReserveFlags(effectiveTriple)) command.push_back(flag);
+            }
 #if !defined(_WIN32)
             if (!options.noRuntime && !options.freestanding && !lannerRuntimePath().empty()) { command.push_back("-pthread"); command.push_back("-ldl"); command.push_back("-lm"); }
 #else
@@ -671,6 +703,10 @@ int CompilerDriver::run(const CompilerOptions& options) {
 #endif
         return runStatus;
     } catch (const std::exception& e) {
+        // Machine-readable contract shared with the Lanner-native driver: the first
+        // stdout line of a rejected compilation is `ERROR <raw exception text>`, exactly
+        // like the dump modes. The rendered diagnostic below stays on stderr for humans.
+        std::cout << "ERROR " << e.what() << std::endl;
         const auto parsed = lanner::diagnostics::parseErrorMessage(e.what());
         std::cerr << lanner::diagnostics::render(parsed, options.inputPath, source);
         return 1;

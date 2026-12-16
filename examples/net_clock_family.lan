@@ -1,0 +1,15 @@
+main() i32:
+    sock: Socket = Net.udpOpen()
+    port: u16 = 46883
+    bound: bool = Net.udpBind(sock, "127.0.0.1", port)
+    flag: bool = true
+    nonblocking: bool = Net.setNonblocking(sock, flag)
+    poller: Poller = Poller.create()
+    mask: i32 = Poller.eventMask(poller, 0)
+    Poller.destroy(poller)
+    Net.close(sock)
+    deadline: u64 = Clock.deadlineAfterNanos(1000000000)
+    late: bool = Clock.expired(deadline)
+    if bound && nonblocking && !late && mask == mask:
+        return 42
+    return 1

@@ -1,0 +1,11 @@
+P[x: i32, y: i32]
+
+main() i32:
+    ps: []P = []P
+    n: i32 = 0
+    while n < 3:
+        p: P = P[x: n, y: 2]
+        if n > 0:
+            ps.push(p)
+        n = n + 1
+    return 0

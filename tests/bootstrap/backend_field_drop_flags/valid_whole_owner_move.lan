@@ -1,0 +1,6 @@
+Pair[left: Arena, right: Arena]
+
+main() i32:
+    first = Pair[left: Arena.create(64), right: Arena.create(128)]
+    second = first
+    return 35

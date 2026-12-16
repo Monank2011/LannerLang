@@ -1,0 +1,2 @@
+f() Result[i32]:
+    return Ok(1)

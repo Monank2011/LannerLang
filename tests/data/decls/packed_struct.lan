@@ -1,0 +1,2 @@
+packed Hdr[tag: u8, len: u32]
+static H: Hdr = Hdr[tag: 1, len: 2]

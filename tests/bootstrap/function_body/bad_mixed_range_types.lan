@@ -1,0 +1,6 @@
+main() i32:
+    start: i32 = 0
+    finish: i64 = 2
+    for i in start..finish:
+        pass
+    return 0

@@ -1,0 +1,10 @@
+Pair[left: [2]i32, right: [2]i32]
+
+main() i32:
+    pair: Pair = Pair[left: [1, 2], right: [3, 4]]
+    i: i32 = 0
+    while i < 2:
+        edit: EditView[i32] = pair.left[:]
+        edit[0] = i
+        i = i + 1
+    return pair.left[0]

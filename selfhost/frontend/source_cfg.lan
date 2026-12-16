@@ -1,0 +1,383 @@
+# Pass 89: syntax-neutral source-CFG topology and bounded cleanup-count planning.
+# Source-body visitors construct candidate reachable edges from parsed control-flow structure.
+# Finalization independently checks that those facts are coherent from entry, that claimed
+# backedges participate in cycles, and that every reachable exit is classified before coverage
+# can be marked complete. The Pass 90 visitor remains topology-only, not an ownership solver.
+# Cleanup predictions are audit-only: cycles and path-dependent counts fail closed.
+SourceCFGNode[nodeId: i32, sourceNodeId: i32, operationKind: i32, reachable: bool, predecessorCount: i32, successorCount: i32, plannedDropCount: i32, exitKind: i32]
+SourceCFGEdge[edgeId: i32, fromNode: i32, toNode: i32, edgeKind: i32, reachable: bool, isBackedge: bool, transferKind: i32]
+SourceCFG[nodes: []SourceCFGNode, edges: []SourceCFGEdge, entryNode: i32, reachableExitCount: i32, hasCycle: bool, reachabilityVerified: bool, backedgesVerified: bool, exitKindsComplete: bool, topologyComplete: bool, validated: bool]
+SourceCFGExitPrediction[exitNodeId: i32, sourceNodeId: i32, exitKind: i32, predictedDropCount: i32, observedDropCount: i32, compared: bool, validated: bool]
+SourceCFGCleanupPlan[predictions: []SourceCFGExitPrediction, sourceCFGValidated: bool, topologyComplete: bool, acyclic: bool, pathCountsConsistent: bool, allExitsCovered: bool, boundedCounterAgreement: bool, productionParityVerified: bool, emissionEnabled: bool, validated: bool]
+comptime SOURCE_CFG_TRANSFER_KEEP = 0
+comptime SOURCE_CFG_TRANSFER_MOVE = 1
+comptime SOURCE_CFG_EXIT_FALLTHROUGH = 0
+comptime SOURCE_CFG_EXIT_RETURN = 1
+comptime SOURCE_CFG_EXIT_TRAP = 2
+comptime SOURCE_CFG_EXIT_BREAK = 3
+comptime SOURCE_CFG_EXIT_UNREACHABLE = 4
+comptime SOURCE_CFG_EXIT_UNKNOWN = -1
+
+sourceCFGEmpty() SourceCFG:
+    return SourceCFG[nodes: []SourceCFGNode, edges: []SourceCFGEdge, entryNode: -1, reachableExitCount: 0, hasCycle: false, reachabilityVerified: false, backedgesVerified: false, exitKindsComplete: false, topologyComplete: false, validated: false]
+
+sourceCFGEmptyCleanupPlan() SourceCFGCleanupPlan:
+    return SourceCFGCleanupPlan[predictions: []SourceCFGExitPrediction, sourceCFGValidated: false, topologyComplete: false, acyclic: false, pathCountsConsistent: false, allExitsCovered: false, boundedCounterAgreement: false, productionParityVerified: false, emissionEnabled: false, validated: false]
+
+sourceCFGAddNode(cfg: &mut SourceCFG, sourceNodeId: i32, operationKind: i32, reachable: bool) i32:
+    if cfg.validated:
+        return -1
+    nodeId: i32 = cfg.nodes.len() as i32
+    cfg.nodes.push(SourceCFGNode[nodeId: nodeId, sourceNodeId: sourceNodeId, operationKind: operationKind, reachable: reachable, predecessorCount: 0, successorCount: 0, plannedDropCount: 0, exitKind: SOURCE_CFG_EXIT_UNKNOWN])
+    return nodeId
+
+sourceCFGSetNodePlannedDrops(cfg: &mut SourceCFG, nodeId: i32, plannedDropCount: i32) bool:
+    if cfg.validated || nodeId < 0 || (nodeId as usize) >= cfg.nodes.len() || plannedDropCount < 0:
+        return false
+    cfg.nodes[nodeId as usize].plannedDropCount = plannedDropCount
+    return true
+
+sourceCFGSetNodeExitKind(cfg: &mut SourceCFG, nodeId: i32, exitKind: i32) bool:
+    if cfg.validated || nodeId < 0 || (nodeId as usize) >= cfg.nodes.len():
+        return false
+    if exitKind < SOURCE_CFG_EXIT_FALLTHROUGH || exitKind > SOURCE_CFG_EXIT_UNREACHABLE:
+        return false
+    cfg.nodes[nodeId as usize].exitKind = exitKind
+    return true
+
+sourceCFGAddEdge(cfg: &mut SourceCFG, fromNode: i32, toNode: i32, edgeKind: i32, transferKind: i32, reachable: bool, isBackedge: bool) bool:
+    if cfg.validated || fromNode < 0 || toNode < 0 || (fromNode as usize) >= cfg.nodes.len() || (toNode as usize) >= cfg.nodes.len():
+        return false
+    if transferKind != SOURCE_CFG_TRANSFER_KEEP && transferKind != SOURCE_CFG_TRANSFER_MOVE:
+        return false
+    if reachable && (!cfg.nodes[fromNode as usize].reachable || !cfg.nodes[toNode as usize].reachable):
+        return false
+    edgeId: i32 = cfg.edges.len() as i32
+    cfg.edges.push(SourceCFGEdge[edgeId: edgeId, fromNode: fromNode, toNode: toNode, edgeKind: edgeKind, reachable: reachable, isBackedge: isBackedge, transferKind: transferKind])
+    return true
+
+# Checks whether a path exists using only source-visitor edges marked reachable. Called while
+# the graph is mutable only from finalization, after every endpoint has been range-checked.
+sourceCFGPathExists(cfg: &SourceCFG, startNode: i32, targetNode: i32) bool:
+    if startNode < 0 || targetNode < 0 || (startNode as usize) >= cfg.nodes.len() || (targetNode as usize) >= cfg.nodes.len():
+        return false
+    seen: []bool = []bool
+    queue: []i32 = []i32
+    for i in 0..cfg.nodes.len():
+        seen.push(false)
+    seen[startNode as usize] = true
+    queue.push(startNode)
+    head: usize = 0
+    while head < queue.len():
+        current: i32 = queue[head]
+        head = head + 1
+        if current == targetNode:
+            return true
+        for edgeIndex in 0..cfg.edges.len():
+            if cfg.edges[edgeIndex].reachable && cfg.edges[edgeIndex].fromNode == current:
+                nextNode: usize = cfg.edges[edgeIndex].toNode as usize
+                if !seen[nextNode]:
+                    seen[nextNode] = true
+                    queue.push(nextNode as i32)
+    return false
+
+sourceCFGFinalize(cfg: &mut SourceCFG) bool:
+    if cfg.validated || cfg.nodes.len() == 0 || cfg.entryNode < 0 || (cfg.entryNode as usize) >= cfg.nodes.len():
+        return false
+    if !cfg.nodes[cfg.entryNode as usize].reachable:
+        return false
+    for nodeIndex in 0..cfg.nodes.len():
+        if cfg.nodes[nodeIndex].nodeId != nodeIndex as i32 || cfg.nodes[nodeIndex].plannedDropCount < 0:
+            return false
+        cfg.nodes[nodeIndex].predecessorCount = 0
+        cfg.nodes[nodeIndex].successorCount = 0
+
+    # Validate edge identities/endpoints and local reachability consistency before any casts
+    # are used by traversal. A reachable edge cannot touch a node declared unreachable.
+    for edgeIndex in 0..cfg.edges.len():
+        edgeId: i32 = cfg.edges[edgeIndex].edgeId
+        fromNodeId: i32 = cfg.edges[edgeIndex].fromNode
+        toNodeId: i32 = cfg.edges[edgeIndex].toNode
+        transferKind: i32 = cfg.edges[edgeIndex].transferKind
+        edgeReachable: bool = cfg.edges[edgeIndex].reachable
+        if edgeId != edgeIndex as i32 || fromNodeId < 0 || toNodeId < 0 || (fromNodeId as usize) >= cfg.nodes.len() || (toNodeId as usize) >= cfg.nodes.len():
+            return false
+        if transferKind != SOURCE_CFG_TRANSFER_KEEP && transferKind != SOURCE_CFG_TRANSFER_MOVE:
+            return false
+        if edgeReachable && (!cfg.nodes[fromNodeId as usize].reachable || !cfg.nodes[toNodeId as usize].reachable):
+            return false
+
+    # Recompute reachability from entry, instead of accepting disconnected nodes as reachable.
+    computedReachable: []bool = []bool
+    queue: []i32 = []i32
+    for i in 0..cfg.nodes.len():
+        computedReachable.push(false)
+    computedReachable[cfg.entryNode as usize] = true
+    queue.push(cfg.entryNode)
+    head: usize = 0
+    while head < queue.len():
+        current: i32 = queue[head]
+        head = head + 1
+        for edgeIndex in 0..cfg.edges.len():
+            if cfg.edges[edgeIndex].reachable && cfg.edges[edgeIndex].fromNode == current:
+                nextIndex: usize = cfg.edges[edgeIndex].toNode as usize
+                if !computedReachable[nextIndex]:
+                    computedReachable[nextIndex] = true
+                    queue.push(nextIndex as i32)
+    for nodeIndex in 0..cfg.nodes.len():
+        if computedReachable[nodeIndex] != cfg.nodes[nodeIndex].reachable:
+            return false
+    cfg.reachabilityVerified = true
+
+    # Recompute degrees, detect all reachable cycle edges by testing path(to, from), and
+    # reject any caller-declared backedge that does not close a reachable cycle.
+    cfg.hasCycle = false
+    cfg.backedgesVerified = true
+    for edgeIndex in 0..cfg.edges.len():
+        if cfg.edges[edgeIndex].reachable:
+            fromNode: usize = cfg.edges[edgeIndex].fromNode as usize
+            toNode: usize = cfg.edges[edgeIndex].toNode as usize
+            cfg.nodes[fromNode].successorCount = cfg.nodes[fromNode].successorCount + 1
+            cfg.nodes[toNode].predecessorCount = cfg.nodes[toNode].predecessorCount + 1
+            closesCycle: bool = sourceCFGPathExists(cfg, toNode as i32, fromNode as i32)
+            if closesCycle:
+                cfg.hasCycle = true
+            if cfg.edges[edgeIndex].isBackedge && !closesCycle:
+                cfg.backedgesVerified = false
+                return false
+
+    cfg.reachableExitCount = 0
+    cfg.exitKindsComplete = true
+    for nodeIndex in 0..cfg.nodes.len():
+        if cfg.nodes[nodeIndex].reachable && cfg.nodes[nodeIndex].successorCount == 0:
+            cfg.reachableExitCount = cfg.reachableExitCount + 1
+            if cfg.nodes[nodeIndex].exitKind == SOURCE_CFG_EXIT_UNKNOWN:
+                cfg.exitKindsComplete = false
+    cfg.topologyComplete = false
+    cfg.validated = true
+    return true
+
+sourceCFGMarkCoverageComplete(cfg: &mut SourceCFG, sourceTraversalComplete: bool) bool:
+    if !cfg.validated || !cfg.reachabilityVerified || !cfg.backedgesVerified || !cfg.exitKindsComplete || !sourceTraversalComplete:
+        cfg.topologyComplete = false
+        return false
+    cfg.topologyComplete = true
+    return true
+
+# Produce exact per-exit counts only for complete acyclic graphs where all incoming paths agree.
+# Node drop annotations stand for validated candidate cleanup obligations at that program point.
+# This is a testable plan prototype, not the BodyGuard production plan and never enables emission.
+sourceCFGBuildCleanupPlan(cfg: &SourceCFG) SourceCFGCleanupPlan:
+    plan: SourceCFGCleanupPlan = sourceCFGEmptyCleanupPlan()
+    plan.sourceCFGValidated = cfg.validated && cfg.reachabilityVerified && cfg.backedgesVerified
+    plan.topologyComplete = cfg.topologyComplete
+    plan.acyclic = !cfg.hasCycle
+    plan.pathCountsConsistent = false
+    plan.allExitsCovered = false
+    plan.boundedCounterAgreement = false
+    plan.productionParityVerified = false
+    plan.emissionEnabled = false
+    if !plan.sourceCFGValidated || !cfg.topologyComplete || cfg.hasCycle || cfg.reachableExitCount <= 0:
+        return sourceCFGEmptyCleanupPlan()
+
+    known: []bool = []bool
+    minimum: []i32 = []i32
+    maximum: []i32 = []i32
+    for i in 0..cfg.nodes.len():
+        known.push(false)
+        minimum.push(0)
+        maximum.push(0)
+    entry: usize = cfg.entryNode as usize
+    known[entry] = true
+    minimum[entry] = cfg.nodes[entry].plannedDropCount
+    maximum[entry] = cfg.nodes[entry].plannedDropCount
+
+    # A DAG settles in at most |V| scans. Keep min/max at joins so unequal incoming cleanup
+    # budgets cannot accidentally collapse into a single apparently precise prediction.
+    for iteration in 0..cfg.nodes.len():
+        changed: bool = false
+        for edgeIndex in 0..cfg.edges.len():
+            if !cfg.edges[edgeIndex].reachable:
+                continue
+            fromIndex: usize = cfg.edges[edgeIndex].fromNode as usize
+            toIndex: usize = cfg.edges[edgeIndex].toNode as usize
+            if !known[fromIndex]:
+                continue
+            candidateMin: i32 = minimum[fromIndex] + cfg.nodes[toIndex].plannedDropCount
+            candidateMax: i32 = maximum[fromIndex] + cfg.nodes[toIndex].plannedDropCount
+            if !known[toIndex]:
+                known[toIndex] = true
+                minimum[toIndex] = candidateMin
+                maximum[toIndex] = candidateMax
+                changed = true
+            else:
+                nextMin: i32 = minimum[toIndex]
+                nextMax: i32 = maximum[toIndex]
+                if candidateMin < nextMin:
+                    nextMin = candidateMin
+                if candidateMax > nextMax:
+                    nextMax = candidateMax
+                if nextMin != minimum[toIndex] || nextMax != maximum[toIndex]:
+                    minimum[toIndex] = nextMin
+                    maximum[toIndex] = nextMax
+                    changed = true
+        if !changed:
+            break
+
+    plan.pathCountsConsistent = true
+    plan.allExitsCovered = true
+    for nodeIndex in 0..cfg.nodes.len():
+        if cfg.nodes[nodeIndex].reachable && !known[nodeIndex]:
+            plan.allExitsCovered = false
+        if cfg.nodes[nodeIndex].reachable && cfg.nodes[nodeIndex].successorCount == 0:
+            exact: bool = known[nodeIndex] && minimum[nodeIndex] == maximum[nodeIndex] && cfg.nodes[nodeIndex].exitKind != SOURCE_CFG_EXIT_UNKNOWN
+            predicted: i32 = -1
+            if exact:
+                predicted = minimum[nodeIndex]
+            else:
+                plan.pathCountsConsistent = false
+            plan.predictions.push(SourceCFGExitPrediction[exitNodeId: cfg.nodes[nodeIndex].nodeId, sourceNodeId: cfg.nodes[nodeIndex].sourceNodeId, exitKind: cfg.nodes[nodeIndex].exitKind, predictedDropCount: predicted, observedDropCount: -1, compared: false, validated: exact])
+    plan.validated = plan.allExitsCovered && plan.pathCountsConsistent && plan.predictions.len() as i32 == cfg.reachableExitCount
+    return plan
+
+# Runtime observations are joined to a unique per-exit prediction. A mismatch is recorded and
+# fails immediately. Even all matching bounded fixtures do not certify production parity.
+sourceCFGCompareObservedExitCount(plan: &mut SourceCFGCleanupPlan, exitNodeId: i32, observedDropCount: i32) bool:
+    if !plan.validated || observedDropCount < 0:
+        return false
+    found: i32 = -1
+    for i in 0..plan.predictions.len():
+        if plan.predictions[i].exitNodeId == exitNodeId:
+            if found != -1:
+                return false
+            found = i as i32
+    if found < 0:
+        return false
+    index: usize = found as usize
+    if plan.predictions[index].compared:
+        return false
+    plan.predictions[index].observedDropCount = observedDropCount
+    plan.predictions[index].compared = true
+    if observedDropCount != plan.predictions[index].predictedDropCount:
+        plan.boundedCounterAgreement = false
+        return false
+    allCompared: bool = true
+    for i in 0..plan.predictions.len():
+        if !plan.predictions[i].compared:
+            allCompared = false
+    plan.boundedCounterAgreement = allCompared
+    # Deliberately never promote productionParityVerified or emissionEnabled here.
+    return true
+
+sourceCFGRunInterfaceTests() bool:
+    cfg: SourceCFG = sourceCFGEmpty()
+    cfg.entryNode = 0
+    for i in 0..6:
+        sourceCFGAddNode(&mut cfg, 8800 + i, i, i != 5)
+    if !sourceCFGSetNodeExitKind(&mut cfg, 3, SOURCE_CFG_EXIT_RETURN) || !sourceCFGSetNodeExitKind(&mut cfg, 4, SOURCE_CFG_EXIT_FALLTHROUGH):
+        return false
+    if !sourceCFGAddEdge(&mut cfg, 0, 1, 1, SOURCE_CFG_TRANSFER_KEEP, true, false) || !sourceCFGAddEdge(&mut cfg, 1, 2, 2, SOURCE_CFG_TRANSFER_KEEP, true, false) || !sourceCFGAddEdge(&mut cfg, 2, 1, 3, SOURCE_CFG_TRANSFER_KEEP, true, true) || !sourceCFGAddEdge(&mut cfg, 1, 3, 4, SOURCE_CFG_TRANSFER_KEEP, true, false) || !sourceCFGAddEdge(&mut cfg, 0, 4, 5, SOURCE_CFG_TRANSFER_MOVE, true, false):
+        return false
+    if sourceCFGAddEdge(&mut cfg, 0, 99, 1, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return false
+    if !sourceCFGFinalize(&mut cfg) || !cfg.validated || !cfg.reachabilityVerified || !cfg.backedgesVerified || !cfg.hasCycle || cfg.reachableExitCount != 2 || !cfg.nodes[4].reachable || cfg.nodes[5].reachable:
+        return false
+    if !sourceCFGMarkCoverageComplete(&mut cfg, true) || !cfg.topologyComplete:
+        return false
+    if sourceCFGAddNode(&mut cfg, 9999, 7, true) != -1:
+        return false
+    cyclicPlan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(&cfg)
+    if cyclicPlan.validated:
+        return false
+
+    # Pass 89 rejects disconnected nodes that the caller incorrectly marks reachable.
+    disconnected: SourceCFG = sourceCFGEmpty()
+    disconnected.entryNode = 0
+    sourceCFGAddNode(&mut disconnected, 1, 0, true)
+    sourceCFGAddNode(&mut disconnected, 2, 0, true)
+    sourceCFGSetNodeExitKind(&mut disconnected, 0, SOURCE_CFG_EXIT_FALLTHROUGH)
+    sourceCFGSetNodeExitKind(&mut disconnected, 1, SOURCE_CFG_EXIT_RETURN)
+    if sourceCFGFinalize(&mut disconnected):
+        return false
+
+    # Pass 89 rejects a claimed backedge if there is no path back to its source.
+    fakeBackedge: SourceCFG = sourceCFGEmpty()
+    fakeBackedge.entryNode = 0
+    sourceCFGAddNode(&mut fakeBackedge, 1, 0, true)
+    sourceCFGAddNode(&mut fakeBackedge, 2, 0, true)
+    sourceCFGSetNodeExitKind(&mut fakeBackedge, 1, SOURCE_CFG_EXIT_RETURN)
+    sourceCFGAddEdge(&mut fakeBackedge, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, true)
+    if sourceCFGFinalize(&mut fakeBackedge):
+        return false
+    return true
+
+sourceCFGRunCleanupPlanTests() bool:
+    # Straight-line plan predicts one drop at the single return and can compare the observation.
+    cfg: SourceCFG = sourceCFGEmpty()
+    cfg.entryNode = 0
+    sourceCFGAddNode(&mut cfg, 100, 0, true)
+    sourceCFGAddNode(&mut cfg, 101, 1, true)
+    sourceCFGAddNode(&mut cfg, 102, 2, true)
+    sourceCFGSetNodePlannedDrops(&mut cfg, 1, 1)
+    sourceCFGSetNodeExitKind(&mut cfg, 2, SOURCE_CFG_EXIT_RETURN)
+    if !sourceCFGAddEdge(&mut cfg, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false) || !sourceCFGAddEdge(&mut cfg, 1, 2, 0, SOURCE_CFG_TRANSFER_KEEP, true, false):
+        return false
+    if !sourceCFGFinalize(&mut cfg) || !sourceCFGMarkCoverageComplete(&mut cfg, true):
+        return false
+    plan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(&cfg)
+    if !plan.validated || plan.predictions.len() != 1 || plan.predictions[0].predictedDropCount != 1 || plan.productionParityVerified || plan.emissionEnabled:
+        return false
+    if !sourceCFGCompareObservedExitCount(&mut plan, 2, 1) || !plan.boundedCounterAgreement || plan.productionParityVerified || plan.emissionEnabled:
+        return false
+    if sourceCFGCompareObservedExitCount(&mut plan, 2, 1):
+        return false
+
+    # Equal-count branch paths can be represented precisely; unequal-count paths are rejected.
+    branches: SourceCFG = sourceCFGEmpty()
+    branches.entryNode = 0
+    for i in 0..4:
+        sourceCFGAddNode(&mut branches, 200 + i, i, true)
+    sourceCFGSetNodePlannedDrops(&mut branches, 1, 1)
+    sourceCFGSetNodePlannedDrops(&mut branches, 2, 1)
+    sourceCFGSetNodeExitKind(&mut branches, 3, SOURCE_CFG_EXIT_FALLTHROUGH)
+    sourceCFGAddEdge(&mut branches, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branches, 0, 2, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branches, 1, 3, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut branches, 2, 3, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    if !sourceCFGFinalize(&mut branches) || !sourceCFGMarkCoverageComplete(&mut branches, true):
+        return false
+    branchPlan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(&branches)
+    if !branchPlan.validated || branchPlan.predictions.len() != 1 || branchPlan.predictions[0].predictedDropCount != 1:
+        return false
+
+    mismatch: SourceCFG = sourceCFGEmpty()
+    mismatch.entryNode = 0
+    for i in 0..4:
+        sourceCFGAddNode(&mut mismatch, 300 + i, i, true)
+    sourceCFGSetNodePlannedDrops(&mut mismatch, 1, 1)
+    sourceCFGSetNodePlannedDrops(&mut mismatch, 2, 2)
+    sourceCFGSetNodeExitKind(&mut mismatch, 3, SOURCE_CFG_EXIT_RETURN)
+    sourceCFGAddEdge(&mut mismatch, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut mismatch, 0, 2, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut mismatch, 1, 3, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut mismatch, 2, 3, 1, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    if !sourceCFGFinalize(&mut mismatch) || !sourceCFGMarkCoverageComplete(&mut mismatch, true):
+        return false
+    mismatchPlan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(&mismatch)
+    if mismatchPlan.validated || mismatchPlan.pathCountsConsistent || mismatchPlan.predictions.len() != 1 || mismatchPlan.predictions[0].validated:
+        return false
+
+    # A loop is explicitly outside this bounded static counter model.
+    loopGraph: SourceCFG = sourceCFGEmpty()
+    loopGraph.entryNode = 0
+    sourceCFGAddNode(&mut loopGraph, 400, 0, true)
+    sourceCFGAddNode(&mut loopGraph, 401, 1, true)
+    sourceCFGSetNodeExitKind(&mut loopGraph, 1, SOURCE_CFG_EXIT_FALLTHROUGH)
+    sourceCFGAddEdge(&mut loopGraph, 0, 1, 0, SOURCE_CFG_TRANSFER_KEEP, true, false)
+    sourceCFGAddEdge(&mut loopGraph, 1, 0, 1, SOURCE_CFG_TRANSFER_KEEP, true, true)
+    if !sourceCFGFinalize(&mut loopGraph) || !sourceCFGMarkCoverageComplete(&mut loopGraph, true):
+        return false
+    loopPlan: SourceCFGCleanupPlan = sourceCFGBuildCleanupPlan(&loopGraph)
+    if loopPlan.validated:
+        return false
+    return true

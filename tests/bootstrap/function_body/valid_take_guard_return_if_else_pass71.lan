@@ -1,0 +1,16 @@
+extractWithChoice(usePayload: bool) []i32:
+    result: Result[[]i32, i32] = Ok([11, 12])
+    take result is Ok(values) -> if usePayload:
+        return values
+    else:
+        return [13, 14]
+    return [0]
+
+main() i32:
+    fromPayload: []i32 = extractWithChoice(true)
+    if fromPayload[0] != 11 || fromPayload[1] != 12:
+        return 1
+    fromFallback: []i32 = extractWithChoice(false)
+    if fromFallback[0] != 13 || fromFallback[1] != 14:
+        return 2
+    return 0

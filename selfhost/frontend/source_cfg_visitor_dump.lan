@@ -1,0 +1,140 @@
+# Pass 90 source-body CFG visitor test driver. Reads the source fixture named by
+# LANNER_SELFHOST_INPUT, parses its real AST, then validates each function body's CFG.
+import "parser.lan"
+import "lexer.lan" as lex
+import "source_cfg_visitor.lan"
+
+main() i32:
+    path: string = getEnv("LANNER_SELFHOST_INPUT")
+    if stringLen(path) == 0:
+        writeRaw("FAIL: missing source CFG fixture path")
+        writeByteRaw(10)
+        return 1
+    src: []u8 = readFile(path)
+    lx = lex.newLexer(src)
+    lex.tokenize(&mut lx)
+    if lx.failed:
+        writeRaw("FAIL: source CFG fixture did not lex")
+        writeByteRaw(10)
+        return 1
+    ps = newParser(lx)
+    parseProgram(&mut ps)
+    if ps.failed || ps.root < 0:
+        writeRaw("FAIL: source CFG fixture did not parse")
+        writeByteRaw(10)
+        return 1
+    functionCount: i32 = 0
+    sawStructuredControl: bool = false
+    sawTrapExit: bool = false
+    sawUnreachableExit: bool = false
+    sawDeadTail: bool = false
+    sawBreakNode: bool = false
+    sawContinueNode: bool = false
+    sawBackedge: bool = false
+    sawGuard: bool = false
+    sawUnsafeBlock: bool = false
+    sawFailClosed: bool = false
+    sawBreakEdge: bool = false
+    sawContinueEdge: bool = false
+    sawNestedTrapReturn: bool = false
+    sawTrapInCondition: bool = false
+    sawConditionalTrapIncomplete: bool = false
+    sawTypedInvalidJumpDiagnostic: bool = false
+    sawOwnershipEvents: bool = false
+    sawTransferCandidate: bool = false
+    sawUnknownOwnershipEffect: bool = false
+    currentDecl: i32 = ps.nodes[ps.root as usize].b
+    while currentDecl >= 0:
+        if ps.nodes[currentDecl as usize].kind == NK_DeclFunction && ps.nodes[currentDecl as usize].f >= 0:
+            functionCount = functionCount + 1
+            isUnsupportedBreak: bool = sourceCFGVisitorStringIs(&ps, ps.nodes[currentDecl as usize].s0, "sourceCfgUnsupportedBreak")
+            isNestedTrapReturn: bool = sourceCFGVisitorStringIs(&ps, ps.nodes[currentDecl as usize].s0, "sourceCfgNestedTrapReturn")
+            isTrapInCondition: bool = sourceCFGVisitorStringIs(&ps, ps.nodes[currentDecl as usize].s0, "sourceCfgTrapInCondition")
+            isConditionalTrap: bool = sourceCFGVisitorStringIs(&ps, ps.nodes[currentDecl as usize].s0, "sourceCfgConditionalTrap")
+            typedResult: SourceCFGBodyBuildResult = sourceCFGBuildBodyResult(&ps, ps.nodes[currentDecl as usize].f)
+            cfg: SourceCFG = sourceCFGBuildFromBody(&ps, ps.nodes[currentDecl as usize].f)
+            ownership: SourceCFGOwnershipAnalysis = sourceCFGVisitorCollectOwnershipAnalysis(&ps, &typedResult.cfg)
+            if !sourceCFGOwnershipAnalysisWellFormed(&ps, &typedResult.cfg, &ownership) || ownership.sourceNodeCount != typedResult.visitedStatementCount || (ownership.events.len() as i32) < ownership.sourceNodeCount:
+                writeRaw("FAIL: typed ownership-event analysis/CFG mapping")
+                writeByteRaw(10)
+                return 1
+            if ownership.events.len() as i32 > ownership.sourceNodeCount:
+                sawOwnershipEvents = true
+            if ownership.transferCandidateCount > 0:
+                sawTransferCandidate = true
+            if ownership.unknownEffectCount > 0:
+                sawUnknownOwnershipEffect = true
+            for ownershipIndex in 0..ownership.events.len():
+                ownershipEvent: &SourceCFGOwnershipEvent = &ownership.events[ownershipIndex]
+                if ownershipEvent.semanticDispositionProven:
+                    writeRaw("FAIL: syntax candidate incorrectly promoted to semantic ownership proof")
+                    writeByteRaw(10)
+                    return 1
+            if !cfg.validated || !cfg.reachabilityVerified || !cfg.backedgesVerified:
+                writeRaw("FAIL: source CFG topology validation")
+                writeByteRaw(10)
+                return 1
+            if isUnsupportedBreak:
+                if cfg.topologyComplete || cfg.exitKindsComplete || typedResult.coverageComplete || typedResult.reasonCode != SOURCE_CFG_BODY_REASON_INVALID_JUMP || typedResult.offendingSourceNodeId < 0 || typedResult.sourceLine <= 0 || typedResult.sourceColumn <= 0:
+                    writeRaw("FAIL: invalid break did not produce a typed source-span diagnostic")
+                    writeByteRaw(10)
+                    return 1
+                sawFailClosed = true
+                sawTypedInvalidJumpDiagnostic = true
+            elif isConditionalTrap:
+                if cfg.topologyComplete || cfg.exitKindsComplete || typedResult.coverageComplete || typedResult.reasonCode != SOURCE_CFG_BODY_REASON_CONDITIONAL_TERMINAL || typedResult.offendingSourceNodeId < 0 || typedResult.sourceLine <= 0 || typedResult.sourceColumn <= 0:
+                    writeRaw("FAIL: conditional terminal expression must report incomplete coverage with a source span")
+                    writeByteRaw(10)
+                    return 1
+                sawConditionalTrapIncomplete = true
+            else:
+                if !cfg.exitKindsComplete || !cfg.topologyComplete || !typedResult.coverageComplete || typedResult.reasonCode != SOURCE_CFG_BODY_REASON_NONE:
+                    writeRaw("FAIL: supported statement fixture incomplete")
+                    writeByteRaw(10)
+                    return 1
+                if !sourceCFGVisitorSourceIdsWellFormed(&ps, &cfg) || !sourceCFGVisitorBranchEdgesWellFormed(&cfg) || !sourceCFGVisitorJumpEdgesWellFormed(&cfg) || !sourceCFGVisitorTerminalEdgesWellFormed(&cfg):
+                    writeRaw("FAIL: source CFG edge/source-identity contract")
+                    writeByteRaw(10)
+                    return 1
+                if sourceCFGVisitorCountReachableKind(&cfg, NK_If) > 0 && sourceCFGVisitorCountReachableKind(&cfg, NK_While) >= 2 && sourceCFGVisitorCountReachableKind(&cfg, NK_For) > 0:
+                    sawStructuredControl = true
+                if sourceCFGVisitorCountReachableKind(&cfg, NK_Guard) > 0:
+                    sawGuard = true
+                if sourceCFGVisitorCountReachableKind(&cfg, NK_UnsafeBlock) > 0:
+                    sawUnsafeBlock = true
+                if sourceCFGVisitorHasReachableExit(&cfg, SOURCE_CFG_EXIT_TRAP):
+                    sawTrapExit = true
+                if sourceCFGVisitorHasReachableExit(&cfg, SOURCE_CFG_EXIT_UNREACHABLE):
+                    sawUnreachableExit = true
+                if sourceCFGVisitorCountReachableKind(&cfg, NK_Break) > 0:
+                    sawBreakNode = true
+                if sourceCFGVisitorCountReachableKind(&cfg, NK_Continue) > 0:
+                    sawContinueNode = true
+                if sourceCFGVisitorCountReachableBackedges(&cfg) > 0:
+                    sawBackedge = true
+                for nodeIndex in 0..cfg.nodes.len():
+                    node: &SourceCFGNode = &cfg.nodes[nodeIndex]
+                    if node.reachable && node.exitKind == SOURCE_CFG_EXIT_TRAP && isNestedTrapReturn && node.operationKind == NK_Return:
+                        sawNestedTrapReturn = true
+                    if node.reachable && node.exitKind == SOURCE_CFG_EXIT_TRAP && isTrapInCondition && node.operationKind == NK_If:
+                        sawTrapInCondition = true
+                    if !node.reachable && node.sourceNodeId >= 0 && ps.nodes[node.sourceNodeId as usize].kind == NK_Return:
+                        sawDeadTail = true
+                    if node.reachable && (node.exitKind == SOURCE_CFG_EXIT_RETURN || node.exitKind == SOURCE_CFG_EXIT_TRAP || node.exitKind == SOURCE_CFG_EXIT_UNREACHABLE) && node.successorCount != 0:
+                        writeRaw("FAIL: terminal exit has successors")
+                        writeByteRaw(10)
+                        return 1
+                for edgeIndex in 0..cfg.edges.len():
+                    edge: &SourceCFGEdge = &cfg.edges[edgeIndex]
+                    if edge.reachable && edge.edgeKind == SOURCE_CFG_VISITOR_EDGE_BREAK:
+                        sawBreakEdge = true
+                    if edge.reachable && edge.edgeKind == SOURCE_CFG_VISITOR_EDGE_CONTINUE:
+                        sawContinueEdge = true
+        currentDecl = ps.nodes[currentDecl as usize].next
+    if functionCount < 6 || !sawStructuredControl || !sawTrapExit || !sawUnreachableExit || !sawDeadTail || !sawBreakNode || !sawContinueNode || !sawBackedge || !sawGuard || !sawUnsafeBlock || !sawFailClosed || !sawBreakEdge || !sawContinueEdge || !sawNestedTrapReturn || !sawTrapInCondition || !sawConditionalTrapIncomplete || !sawTypedInvalidJumpDiagnostic || !sawOwnershipEvents || !sawTransferCandidate || !sawUnknownOwnershipEffect:
+        writeRaw("FAIL: missing source-body CFG coverage case")
+        writeByteRaw(10)
+        return 1
+    writeRaw("Pass 92 typed source ownership-event evidence and AST mapping tests: PASS")
+    writeByteRaw(10)
+    return 0

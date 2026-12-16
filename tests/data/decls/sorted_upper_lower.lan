@@ -1,0 +1,6 @@
+b() Nope1:
+    return 0
+B() Nope2:
+    return 0
+_x() Nope3:
+    return 0

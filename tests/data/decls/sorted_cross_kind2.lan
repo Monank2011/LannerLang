@@ -1,0 +1,4 @@
+Zed[a: Nope1]
+enum A:
+    X = 0
+    X = 1

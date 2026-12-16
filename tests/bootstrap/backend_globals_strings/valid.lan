@@ -1,0 +1,18 @@
+static base: i32 = 7
+static negative: i32 = -3
+static active: bool = true
+static mut counter: i32 = 4
+static title: string = "hello\nworld\\"
+
+identity(value: string) string:
+    return value
+
+consume(value: string) i32:
+    fallback: string = "inside"
+    return 20
+
+main() i32:
+    counter = counter + base
+    snapshot: i32 = counter
+    localTitle: string = identity(title)
+    return consume(localTitle) + snapshot

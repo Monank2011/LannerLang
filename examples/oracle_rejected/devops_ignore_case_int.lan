@@ -1,0 +1,4 @@
+main() i32:
+    v: string = "x"
+    ok: bool = v.equalsIgnoreCase(5)
+    return 42

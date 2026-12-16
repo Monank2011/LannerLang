@@ -1,0 +1,6 @@
+mutate(v: View[i32]) i32:
+    v[0] = 42
+    return v[0]
+
+main() i32:
+    return 0

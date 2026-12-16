@@ -1,0 +1,13 @@
+read_part(values: View[i32], lo: usize, hi: usize) i32:
+    part: View[i32] = values[(lo):(hi)]
+    return part[0]
+
+write_part(values: EditView[i32], lo: usize, hi: usize) i32:
+    part: EditView[i32] = values[(lo):(hi)]
+    part[0] = part[0] + 1
+    return part[0]
+
+main() i32:
+    values: [3]i32 = [4, 5, 6]
+    view: View[i32] = values[:]
+    return read_part(view, 0, 3) - 4

@@ -1,0 +1,10 @@
+main() i32:
+    email: Regex = Regex.compile("^[A-Za-z]+ [a-zA-Z0-9]+$")
+    digits: Regex = Regex.compile("[0-9]+")
+    matched: bool = Regex.isMatch(email, "Lanner 42")
+    found: i64 = Regex.find(digits, "abc 123")
+    Regex.free(email)
+    Regex.free(digits)
+    if matched && found == 4:
+        return 42
+    return 1

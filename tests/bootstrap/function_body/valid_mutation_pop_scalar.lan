@@ -1,0 +1,5 @@
+main() i32:
+    xs: []i32 = []i32
+    xs.push(1)
+    x: i32 = xs.pop()
+    return x

@@ -1,0 +1,3 @@
+main() i32:
+    value: f64 = parseF64("12.3")
+    return value as i32

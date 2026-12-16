@@ -1,0 +1,4 @@
+main() i32:
+    if true:
+        invalid: bool = 5
+    return 42

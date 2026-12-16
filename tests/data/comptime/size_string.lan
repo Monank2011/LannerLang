@@ -1,0 +1,2 @@
+comptime S = "x"
+Bad[a: [S]u8]

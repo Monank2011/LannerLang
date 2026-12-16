@@ -1,0 +1,6 @@
+identity(value: &i64) &i64:
+    return value
+
+main() i32:
+    value: i64 = 9
+    return 0

@@ -1,0 +1,8 @@
+forward_ref(value: &i32) &i32:
+    alias: &i32 = value
+    return alias
+
+main() i32:
+    value: i32 = 9
+    ref: &i32 = forward_ref(&value)
+    return ref - 9

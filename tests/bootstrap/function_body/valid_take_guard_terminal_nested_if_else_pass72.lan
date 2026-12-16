@@ -1,0 +1,36 @@
+extractNestedChoice(usePayload: bool, useAlternate: bool) []i32:
+    result: Result[[]i32, []i32] = Ok([11, 12])
+    take result is Ok(values) -> if usePayload:
+        if useAlternate:
+            return values
+        else:
+            return [31, 32]
+    else:
+        return [41, 42]
+    return [0]
+
+extractNestedMismatch() []i32:
+    result: Result[[]i32, []i32] = Err([17, 18])
+    take result is Ok(values) -> if values.len() > 0:
+        if values[0] == 11:
+            return values
+        else:
+            return [51, 52]
+    else:
+        return [61, 62]
+    return [71, 72]
+
+main() i32:
+    a: []i32 = extractNestedChoice(true, true)
+    if a[0] != 11 || a[1] != 12:
+        return 1
+    b: []i32 = extractNestedChoice(true, false)
+    if b[0] != 31 || b[1] != 32:
+        return 2
+    c: []i32 = extractNestedChoice(false, true)
+    if c[0] != 41 || c[1] != 42:
+        return 3
+    d: []i32 = extractNestedMismatch()
+    if d[0] != 71 || d[1] != 72:
+        return 4
+    return 0

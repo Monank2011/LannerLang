@@ -13,7 +13,7 @@
 class LLVMCodeGenerator {
 public:
     std::string generate(const Program& program, bool includeRuntime = true, const std::string& targetTriple = {});
-    // Lanner 3.0.0: emit user functions with internal linkage (whole-program executables only).
+    // Lanner 4.0.0: emit user functions with internal linkage (whole-program executables only).
     void setInternalizeFunctions(bool enabled) { internalizeFunctions = enabled; }
 
 private:
@@ -22,6 +22,19 @@ private:
         std::string addr;
         bool moved = false;
         bool cleaned = false;
+        // Runtime ownership state. Unlike moved/cleaned, this flag is path-sensitive
+        // and therefore remains correct across branches, early exits, and loop edges.
+        std::string dropFlag;
+        // Per-projection runtime ownership flags for owning named struct fields.
+        // Keys are stable relative paths such as "payload.items". Source-level
+        // partial moves remain disabled until the typechecker and self-hosted
+        // checker have matching field-level ownership semantics.
+        std::map<std::string, std::string> fieldDropFlags;
+        LocalBinding() = default;
+        LocalBinding(TypeNode* bindingType, std::string bindingAddr, bool isMoved = false,
+                     bool isCleaned = false, std::string bindingDropFlag = {})
+            : type(bindingType), addr(std::move(bindingAddr)), moved(isMoved), cleaned(isCleaned),
+              dropFlag(std::move(bindingDropFlag)) {}
     };
 
     struct LoopContext {
@@ -46,6 +59,7 @@ private:
     std::vector<std::unique_ptr<TypeNode>> ownedLocalTypes;
     int tempCounter = 0;
     int labelCounter = 0;
+    int emitExprDepth = 0;
     bool blockTerminated = false;
     std::vector<std::string> stringLiterals;
     bool includeRuntime = true;
@@ -74,16 +88,25 @@ private:
 
     std::string emitArenaCreate(const Expr* expr);
     std::string emitDynamicArrayPush(const Expr* target, const Expr* value, int line);
+    std::string emitDynamicArrayPop(const Expr* target, int line);
     void emitDynamicArrayReserve(const Expr* target, const Expr* capacityExpr, int line);
     std::string dynamicArrayElementType(const TypeNode* arrayType) const;
     std::string emitTypeSize(const std::string& elementType);
     std::string emitTypeAlign(const std::string& elementType);
     std::string arenaAddressFor(const std::string& arenaName, int line);
+    void initializeDropFlag(LocalBinding& local, bool active);
+    void initializeFieldDropFlags(LocalBinding& local, const TypeNode* type,
+                                  const std::string& prefix, bool active);
+    void setDropFlag(LocalBinding& local, bool active);
+    void setAllFieldDropFlags(LocalBinding& local, bool active);
+    void setFieldDropFlagsUnder(LocalBinding& local, const std::string& projection, bool active);
+    void markBindingMoved(LocalBinding* local);
     void cleanupBinding(const std::string& name, LocalBinding& local);
     void cleanupCurrentScope();
     void cleanupScopesFrom(std::size_t depth);
     void cleanupAllScopes();
-    void markMovedArgument(const Expr* arg, const TypeNode* paramType);
+    bool collectNamedFieldPlace(const Expr* expr, std::string& root, std::string& projection) const;
+    void markMovedPlace(const Expr* arg, const TypeNode* paramType);
     std::string emitDynamicArrayLiteral(const Expr* expr, const std::string& arenaAddress);
     std::string emitBuiltinCall(const Expr* expr);
     std::string emitStaticConstant(const Expr* expr, const TypeNode* type);

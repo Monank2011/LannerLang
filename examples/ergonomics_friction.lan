@@ -1,0 +1,42 @@
+# Lanner 4.0.0: removes the friction found while writing the self-hosted frontend.
+# pop(); push/pop through struct fields; literal on the left; soft keywords as names;
+# omitted `void` return type.
+
+Stack[items: []i32, packed: i32, align: i32]
+
+pushTwice(s: &mut Stack, a: i32, b: i32):
+    s.items.push(a)
+    s.items.push(b)
+
+popSum(s: &mut Stack) i32:
+    total: i32 = 0
+    while s.items.len() > 0:
+        total += s.items.pop()
+    return total
+
+digitChar(v: u64) u64:
+    return 48 + v % 10
+
+shiftBit(n: u32) u32:
+    return 1 << n
+
+main() i32:
+    s = Stack[items: []i32, packed: 7, align: 9]
+    pushTwice(&mut s, 5, 6)
+    s.items.push(10)                         # owned struct field
+    s.items.len() != 3 -> return 1
+    s.items.pop() != 10 -> return 2          # pop() returns the last element
+    popSum(&mut s) != 11 -> return 3
+    s.items.len() != 0 -> return 4
+    s.packed + s.align != 16 -> return 5     # soft keywords as field names
+    fn: i32 = 3                              # and as variable names
+    section: i32 = 4
+    fn + section != 7 -> return 6
+    digitChar(57) != 55 -> return 7          # literal on the left adopts u64
+    shiftBit(4) != 16 -> return 8            # `1 << n` adopts the shift operand's type
+    bytes: []u8 = []u8.new()
+    bytes.push(1)
+    bytes.push(2)
+    last: u8 = bytes.pop()
+    last != 2 -> return 9
+    return 0

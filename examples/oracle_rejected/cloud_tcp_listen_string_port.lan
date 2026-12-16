@@ -1,0 +1,3 @@
+main() i32:
+    l: Socket = Net.tcpListen("127.0.0.1", "port", 4)
+    return 42

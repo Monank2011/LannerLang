@@ -1,0 +1,8 @@
+takeArray68(values: []i32) void:
+    return
+
+main() i32:
+    result: Result[[]i32, []i32] = Err([7, 8])
+    take result is Ok(values) -> takeArray68(values)
+    result = Ok([1, 2])
+    return 0

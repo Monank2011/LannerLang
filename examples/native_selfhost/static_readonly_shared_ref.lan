@@ -1,0 +1,7 @@
+static K: i64 = 7
+
+show(v: &i64) i64:
+    return v + 1
+
+main() i32:
+    return show(&K) as i32

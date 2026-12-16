@@ -1,0 +1,6 @@
+main() i32:
+    a = xs[1:2]
+    b = xs[:2]
+    c = xs[1:]
+    d = xs[:]
+    return 0

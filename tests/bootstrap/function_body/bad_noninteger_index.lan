@@ -1,0 +1,5 @@
+read(xs: [3]i32, index: f64) i32:
+    return xs[index]
+
+main() i32:
+    return 0

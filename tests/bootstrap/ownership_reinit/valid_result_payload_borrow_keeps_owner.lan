@@ -1,0 +1,10 @@
+make() Result[[]i32, i32]:
+    values: []i32 = [4, 6]
+    return Ok(values)
+
+main() i32:
+    result = make()
+    seen: i32 = 0
+    result is Ok(first) -> seen = first[0]
+    result is Ok(second) -> return seen + second[1]
+    return 1

@@ -1,0 +1,7 @@
+main() i32:
+    values: []i32 = [10]
+    other: []i32 = [20]
+    view: View[i32] = values[:]
+    view = other[:]
+    other.push(30)
+    return view[0]

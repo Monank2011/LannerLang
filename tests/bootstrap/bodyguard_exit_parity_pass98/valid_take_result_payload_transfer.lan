@@ -1,0 +1,9 @@
+# Pass 98: the matched payload is returned to the caller, so this function must not drop it.
+transferPayload98() []i32:
+    result: Result[[]i32, []i32] = Ok([31, 32, 33])
+    take result is Ok(payload) -> return payload
+    return [0]
+
+main() i32:
+    values: []i32 = transferPayload98()
+    return values.len() as i32

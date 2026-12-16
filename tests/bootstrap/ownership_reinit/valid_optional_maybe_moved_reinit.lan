@@ -1,0 +1,12 @@
+consume(value: []i32?) void:
+    return
+
+accept(value: []i32?) i32:
+    return 37
+
+main() i32:
+    value: []i32? = [1, 2]
+    if true:
+        consume(value)
+    value = [7, 8]
+    return accept(value)

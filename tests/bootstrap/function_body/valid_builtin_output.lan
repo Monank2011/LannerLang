@@ -1,0 +1,11 @@
+main() i32:
+    print("hello")
+    print(true)
+    print(42)
+    print(3.5)
+    printInt(42)
+    writeStdout("stdout")
+    writeRaw("raw")
+    writeIntRaw(42)
+    writeByteRaw(10)
+    return 0

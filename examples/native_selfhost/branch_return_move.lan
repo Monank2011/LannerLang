@@ -1,0 +1,6 @@
+# An early-return branch must not mark an owning local moved on its sibling path.
+main() i32:
+    xs: []i32 = [42]
+    if xs.isEmpty():
+        return 1
+    return xs[0]

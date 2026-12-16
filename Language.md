@@ -1,6 +1,6 @@
-# **Lanner 3.0.0 Language Reference**
+# **Lanner 4.0.0 Language Reference**
 
-## **What is new in Lanner 3.0.0**
+## **Language feature overview**
 
 ### Compound assignment
 
@@ -35,6 +35,34 @@ for i in 1..=10:      # 1, 2, ... 10   (inclusive)
 
 - `elif cond:` is shorthand for `else if cond:`.
 - Digit separators in numeric literals: `1_000_000`, `0xFF_FF`, `0b1010_0101`, `3.141_592`.
+
+### More ergonomics
+
+```lanner
+import "lexer.lan" as lex          # namespaced import: lex.Lexer, lex.tokenize(...)
+
+Stack[items: []i32, packed: i32]     # `packed`, `align`, `section`, `threadLocal`, `fn` are valid names
+
+pushTwice(s: &mut Stack, a: i32, b: i32):     # the return type may be omitted (means void)
+    s.items.push(a)                           # push/reserve/pop work through struct fields
+    s.items.push(b)
+
+digit(v: u64) u64:
+    return 48 + v % 10                        # a literal on the LEFT adopts the other operand's type
+```
+
+- `xs.pop()` removes and returns the last element of a dynamic array of copy elements (integers, floats, bool,
+  char). Popping an empty array traps, exactly like an out-of-range index.
+- `push`, `reserve` and `pop` accept a field chain rooted at an owned local or a `&mut` struct (`lx.tokens.push(t)`);
+  through an immutable `&` reference they are rejected.
+- `import "file.lan" as alias` gives the file its own namespace: its top-level names are reachable as `alias.name`
+  (functions, structs, enums, constants, statics, and in types and struct literals: `alias.Counter[size: 1]`).
+  Two modules may therefore declare the same names. Plain `import "file.lan"` is unchanged and shares the global
+  namespace. Notes: diagnostics show the mangled name (`alias__name`); `extern` declarations are never namespaced;
+  an alias is resolved before local variables, so avoid variables named like an alias.
+- `parseF64(bytes, start, len)` parses the decimal text `bytes[start..start+len)` of a `[]u8` into an `f64`.
+- `fn`, `packed`, `align`, `section` and `threadLocal` are soft keywords: they act as keywords in their own
+  positions and are ordinary names everywhere else.
 
 ### Performance and tooling
 
@@ -215,7 +243,13 @@ enum ErrorCode:
 x: i32? = none
 ```
 
-Optional payloads obey ordinary ownership rules.
+Optional payloads obey ordinary ownership rules. The `Some(...)` guard tests for a present payload. For supported payload types, explicit extraction from a named local uses:
+
+```lanner
+take optional is Some(value) -> consume(value)
+```
+
+Without `take`, non-Copy payloads remain borrowed. Direct reference and `View` payload extraction is not supported yet.
 
 ## **17. Results**
 
@@ -236,6 +270,15 @@ Guards:
 r is Ok(v) -> return v
 r is Err(e) -> return 1
 ```
+
+To explicitly transfer a supported payload from a named local:
+
+```lanner
+take result is Ok(v) -> consume(v)
+take result is Err(e) -> report(e)
+```
+
+The transfer occurs only on a matching tag. On a mismatch, the source owner is unchanged. When both matching and mismatch paths continue, the source may become `MaybeMoved` and require reinitialization.
 
 ## **18. Fixed arrays**
 
@@ -411,4 +454,4 @@ lanner app.lan --web -O3 -o app.wasm
 Lanner provides a native `Tensor` handle for f32/f64 rank-1..8 numerical workloads, explicit shape/stride queries, element access, reshape/transpose/slice, elementwise arithmetic, activations, softmax, reductions, dot products, matrix multiplication, and a CPU NCHW convolution kernel. `GradTape` provides explicit reverse-mode autodiff for the bundled operations. `Accel` reports CUDA, ROCm, Metal, and BLAS availability. Optimized BLAS/LAPACK/CUDA/HIP/oneDNN-style libraries are intentionally bound through the same explicit C ABI FFI rather than hidden runtime dependencies.
 ## Runtime domain APIs
 
-Lanner 3.0.0 includes hosted domain namespaces layered on the native compiler: `Game`/`Graphics` for native game windows, input, 2D rendering, textures, audio, frame timing and low-level graphics procedure access; `Tensor`/`GradTape` for native ML workloads; `Web` for browser Wasm integration; `Mobile` for Android/iOS platform services; and `Socket`/`Poller`/`Process` for hosted backend software. These APIs are explicit runtime/library boundaries and do not alter Lanner's ownership model.
+Lanner 4.0.0 includes hosted domain namespaces layered on the native compiler: `Game`/`Graphics` for native game windows, input, 2D rendering, textures, audio, frame timing and low-level graphics procedure access; `Tensor`/`GradTape` for native ML workloads; `Web` for browser Wasm integration; `Mobile` for Android/iOS platform services; and `Socket`/`Poller`/`Process` for hosted backend software. These APIs are explicit runtime/library boundaries and do not alter Lanner's ownership model.

@@ -1,0 +1,379 @@
+# Lanner 4.0.0 self-hosted frontend: comptime evaluator.
+# A faithful port of src/comptime/comptime_eval.cpp, including every overflow check and message.
+# Differential-tested through `lanner FILE --dump-comptime`.
+import "parser.lan"
+import "text.lan"
+
+comptime CV_INT = 0
+comptime CV_FLOAT = 1
+comptime CV_BOOL = 2
+comptime CV_STRING = 3
+
+# `s` is a string-table id (string values are always literals; they are never built at comptime).
+CValue[tag: i32, i: i64, f: f64, b: bool, s: i32]
+
+# Declared comptime constants live in two parallel arrays; an error is recorded in `msg`.
+# `others` holds the names of non-comptime symbols (statics) declared into the same scope by the
+# declaration checker: resolving one at comptime is an error distinct from an unknown name.
+# bodyUnsupported: set by the body checker when inference met a construct it cannot model; the
+# function is then reported as skipped (never as checked) and any error found is discarded.
+Evaluator[names: []i32, vals: []CValue, others: []i32, failed: bool, msg: Text, bodyUnsupported: bool, unsupportedNode: i32, unsafeDepth: i32, bodyCheckedCount: i32, bodySkippedCount: i32, bodyInferenceSkippedCount: i32, bodyExternCount: i32, evalDepth: i64]
+
+newEvaluator() Evaluator:
+    return Evaluator[names: []i32, vals: []CValue, others: []i32, failed: false, msg: newText(), bodyUnsupported: false, unsupportedNode: -1, unsafeDepth: 0, bodyCheckedCount: 0, bodySkippedCount: 0, bodyInferenceSkippedCount: 0, bodyExternCount: 0, evalDepth: 0]
+
+cvInt(v: i64) CValue:
+    return CValue[tag: CV_INT, i: v, f: 0.0, b: false, s: -1]
+
+cvFloat(v: f64) CValue:
+    return CValue[tag: CV_FLOAT, i: 0, f: v, b: false, s: -1]
+
+cvBool(v: bool) CValue:
+    return CValue[tag: CV_BOOL, i: 0, f: 0.0, b: v, s: -1]
+
+cvString(sid: i32) CValue:
+    return CValue[tag: CV_STRING, i: 0, f: 0.0, b: false, s: sid]
+
+# CValue is move-only like every struct; this makes an explicit copy.
+cvCopy(v: &CValue) CValue:
+    return CValue[tag: v.tag, i: v.i, f: v.f, b: v.b, s: v.s]
+
+# ---- string table helpers ------------------------------------------------------------------------
+
+strIs(ps: &mut Parser, sid: i32, text: string) bool:
+    if sid < 0:
+        return false
+    return matchText(&ps.strBytes, ps.strOff[sid as usize], ps.strLen[sid as usize], text)
+
+strEq(ps: &mut Parser, a: i32, b: i32) bool:
+    if a < 0 || b < 0:
+        return a == b
+    size: usize = ps.strLen[a as usize]
+    if size != ps.strLen[b as usize]:
+        return false
+    sa: usize = ps.strOff[a as usize]
+    sb: usize = ps.strOff[b as usize]
+    for k in 0..size:
+        if ps.strBytes[sa + k] != ps.strBytes[sb + k]:
+            return false
+    return true
+
+# ---- diagnostics -----------------------------------------------------------------------------------
+
+# "<msg> at line N" (or "<msg> (line N)" when `paren`).
+failPlain(ev: &mut Evaluator, msg: string, line: i32, paren: bool):
+    if ev.failed:
+        return
+    ev.failed = true
+    textStr(&mut ev.msg, msg)
+    if paren:
+        textStr(&mut ev.msg, " (line ")
+        textInt(&mut ev.msg, line as i64)
+        textStr(&mut ev.msg, ")")
+    else:
+        textStr(&mut ev.msg, " at line ")
+        textInt(&mut ev.msg, line as i64)
+
+# "<pre>'<name>'<mid>N<tail>"
+failQuoted(ev: &mut Evaluator, ps: &mut Parser, pre: string, sid: i32, mid: string, line: i32, tail: string):
+    if ev.failed:
+        return
+    ev.failed = true
+    textStr(&mut ev.msg, pre)
+    textByte(&mut ev.msg, 39)
+    if sid >= 0:
+        textRange(&mut ev.msg, &ps.strBytes, ps.strOff[sid as usize], ps.strLen[sid as usize])
+    textByte(&mut ev.msg, 39)
+    textStr(&mut ev.msg, mid)
+    textInt(&mut ev.msg, line as i64)
+    textStr(&mut ev.msg, tail)
+
+failRaw(ev: &mut Evaluator, msg: string):
+    if ev.failed:
+        return
+    ev.failed = true
+    textStr(&mut ev.msg, msg)
+
+# ---- literals ------------------------------------------------------------------------------------
+
+# Integer literal text (decimal, 0x hex, 0b binary) -> CV_INT, or tag -1 when invalid or > INT64_MAX.
+parseIntLiteral(ps: &mut Parser, sid: i32) CValue:
+    start: usize = ps.strOff[sid as usize]
+    size: usize = ps.strLen[sid as usize]
+    base: u64 = 10
+    first: usize = 0
+    if size > 2 && ps.strBytes[start] == 48:
+        c1: u8 = ps.strBytes[start + 1]
+        if c1 == 120 || c1 == 88:
+            base = 16
+            first = 2
+        elif c1 == 98 || c1 == 66:
+            base = 2
+            first = 2
+    maxValue: u64 = 0xFFFFFFFFFFFFFFFF
+    value: u64 = 0
+    ok: bool = size > first
+    for k in first..size:
+        d: u64 = digitValue(ps.strBytes[start + k])
+        if d >= base:
+            ok = false
+            break
+        if value > (maxValue - d) / base:
+            ok = false
+            break
+        value = value * base + d
+    if !ok || value > 0x7FFFFFFFFFFFFFFF:
+        return CValue[tag: -1, i: 0, f: 0.0, b: false, s: -1]
+    return cvInt(value as i64)
+
+isNumeric(v: &CValue) bool:
+    return v.tag == CV_INT || v.tag == CV_FLOAT
+
+asFloat(v: &CValue) f64:
+    if v.tag == CV_FLOAT:
+        return v.f
+    return v.i as f64
+
+# ---- integer arithmetic with overflow detection -------------------------------------------------------
+
+checkedIntOp(ev: &mut Evaluator, ps: &mut Parser, l: i64, r: i64, op: i32, line: i32) i64:
+    maxValue: i64 = 9223372036854775807
+    minValue: i64 = -9223372036854775807 - 1
+    if strIs(ps, op, "+"):
+        if (r > 0 && l > maxValue - r) || (r < 0 && l < minValue - r):
+            failPlain(ev, "comptime integer overflow", line, false)
+            return 0
+        return l + r
+    if strIs(ps, op, "-"):
+        if (r < 0 && l > maxValue + r) || (r > 0 && l < minValue + r):
+            failPlain(ev, "comptime integer overflow", line, false)
+            return 0
+        return l - r
+    if strIs(ps, op, "*"):
+        if l != 0 && r != 0:
+            if l == -1 && r == minValue:
+                failPlain(ev, "comptime integer overflow", line, false)
+                return 0
+            if r == -1 && l == minValue:
+                failPlain(ev, "comptime integer overflow", line, false)
+                return 0
+            if l > 0:
+                if r > 0 && l > maxValue / r:
+                    failPlain(ev, "comptime integer overflow", line, false)
+                    return 0
+                if r < 0 && r < minValue / l:
+                    failPlain(ev, "comptime integer overflow", line, false)
+                    return 0
+            else:
+                if r > 0 && l < minValue / r:
+                    failPlain(ev, "comptime integer overflow", line, false)
+                    return 0
+                if r < 0 && l < maxValue / r:
+                    failPlain(ev, "comptime integer overflow", line, false)
+                    return 0
+        return l * r
+    if strIs(ps, op, "/"):
+        if r == 0:
+            failPlain(ev, "Division by zero at comptime", line, true)
+            return 0
+        if l == minValue && r == -1:
+            failPlain(ev, "comptime integer overflow", line, false)
+            return 0
+        return l / r
+    failQuoted(ev, ps, "Unknown integer operator ", op, " at line ", line, "")
+    return 0
+
+# ---- expressions -----------------------------------------------------------------------------------
+
+evalExpr(ps: &mut Parser, ev: &mut Evaluator, id: i32) CValue:
+    ev.evalDepth = ev.evalDepth + 1
+    if ev.evalDepth > 2048:
+        ev.evalDepth = ev.evalDepth - 1
+        line: i32 = 0
+        if id >= 0:
+            line = ps.nodes[id as usize].line
+        failPlain(ev, "comptime expression nesting is too deep", line, true)
+        return cvInt(0)
+    r: CValue = evalExprImpl(ps, ev, id)
+    ev.evalDepth = ev.evalDepth - 1
+    return r
+
+evalExprImpl(ps: &mut Parser, ev: &mut Evaluator, id: i32) CValue:
+    if id < 0:
+        failRaw(ev, "Cannot evaluate a null expression at comptime")
+        return cvInt(0)
+    kind: i32 = ps.nodes[id as usize].kind
+    line: i32 = ps.nodes[id as usize].line
+    if kind == NK_IntLit:
+        v: CValue = parseIntLiteral(ps, ps.nodes[id as usize].s0)
+        if v.tag < 0:
+            failPlain(ev, "invalid comptime integer literal", line, false)
+            return cvInt(0)
+        return v
+    if kind == NK_FloatLit:
+        sid: i32 = ps.nodes[id as usize].s0
+        return cvFloat(parseF64(&ps.strBytes, ps.strOff[sid as usize], ps.strLen[sid as usize]))
+    if kind == NK_StringLit:
+        return cvString(ps.nodes[id as usize].s0)
+    if kind == NK_UnaryOp:
+        return evalUnary(ps, ev, id)
+    if kind == NK_BinaryOp:
+        return evalBinary(ps, ev, id)
+    if kind == NK_Identifier:
+        name: i32 = ps.nodes[id as usize].s0
+        # Nearest lexical declaration wins when a local comptime value shadows a global.
+        k: usize = ev.names.len()
+        while k > 0:
+            k = k - 1
+            if strEq(ps, ev.names[k], name):
+                return cvCopy(&ev.vals[k])
+        for k in 0..ev.others.len():
+            if strEq(ps, ev.others[k], name):
+                failQuoted(ev, ps, "", name, " is not a comptime value (line ", line, ")")
+                return cvInt(0)
+        failQuoted(ev, ps, "Unknown identifier ", name, " at comptime (line ", line, ")")
+        return cvInt(0)
+    failPlain(ev, "Expression is not comptime-evaluable", line, false)
+    return cvInt(0)
+
+evalUnary(ps: &mut Parser, ev: &mut Evaluator, id: i32) CValue:
+    v: CValue = evalExpr(ps, ev, ps.nodes[id as usize].h)
+    if ev.failed:
+        return cvInt(0)
+    op: i32 = ps.nodes[id as usize].s1
+    line: i32 = ps.nodes[id as usize].line
+    if strIs(ps, op, "+"):
+        if !isNumeric(&v):
+            failPlain(ev, "Unary '+' requires a numeric comptime value", line, false)
+            return cvInt(0)
+        return cvCopy(&v)
+    if strIs(ps, op, "-"):
+        if v.tag == CV_INT:
+            if v.i == -9223372036854775807 - 1:
+                failPlain(ev, "comptime integer overflow", line, false)
+                return cvInt(0)
+            return cvInt(0 - v.i)
+        if v.tag == CV_FLOAT:
+            return cvFloat(-v.f)
+    if strIs(ps, op, "!"):
+        if v.tag != CV_BOOL:
+            failPlain(ev, "Unary '!' requires bool", line, false)
+            return cvInt(0)
+        return cvBool(!v.b)
+    failQuoted(ev, ps, "Unknown unary operator ", op, " at line ", line, "")
+    return cvInt(0)
+
+evalBinary(ps: &mut Parser, ev: &mut Evaluator, id: i32) CValue:
+    left: CValue = evalExpr(ps, ev, ps.nodes[id as usize].b)
+    if ev.failed:
+        return cvInt(0)
+    right: CValue = evalExpr(ps, ev, ps.nodes[id as usize].c)
+    if ev.failed:
+        return cvInt(0)
+    op: i32 = ps.nodes[id as usize].s1
+    line: i32 = ps.nodes[id as usize].line
+    isEq: bool = strIs(ps, op, "==")
+    isNe: bool = strIs(ps, op, "!=")
+
+    if left.tag == CV_STRING || right.tag == CV_STRING:
+        if left.tag != CV_STRING || right.tag != CV_STRING:
+            failPlain(ev, "String operators require two strings", line, false)
+            return cvInt(0)
+        same: bool = strEq(ps, left.s, right.s)
+        if isEq:
+            return cvBool(same)
+        if isNe:
+            return cvBool(!same)
+        failQuoted(ev, ps, "Operator ", op, " is not valid on strings at line ", line, "")
+        return cvInt(0)
+
+    if left.tag == CV_BOOL || right.tag == CV_BOOL:
+        if left.tag != CV_BOOL || right.tag != CV_BOOL || (!isEq && !isNe):
+            failPlain(ev, "Boolean comptime values only support == and !=", line, false)
+            return cvInt(0)
+        if isEq:
+            return cvBool(left.b == right.b)
+        return cvBool(left.b != right.b)
+
+    if !isNumeric(&left) || !isNumeric(&right):
+        failQuoted(ev, ps, "Operator ", op, " requires numeric operands at line ", line, "")
+        return cvInt(0)
+
+    if left.tag == CV_INT && right.tag == CV_INT:
+        l: i64 = left.i
+        r: i64 = right.i
+        if isEq:
+            return cvBool(l == r)
+        if isNe:
+            return cvBool(l != r)
+        if strIs(ps, op, "<"):
+            return cvBool(l < r)
+        if strIs(ps, op, ">"):
+            return cvBool(l > r)
+        if strIs(ps, op, "<="):
+            return cvBool(l <= r)
+        if strIs(ps, op, ">="):
+            return cvBool(l >= r)
+        if strIs(ps, op, "%"):
+            if r == 0:
+                failPlain(ev, "Division by zero at comptime", line, true)
+                return cvInt(0)
+            if l == -9223372036854775807 - 1 && r == -1:
+                failPlain(ev, "comptime integer overflow", line, false)
+                return cvInt(0)
+            return cvInt(l % r)
+        if strIs(ps, op, "&"):
+            return cvInt(l & r)
+        if strIs(ps, op, "|"):
+            return cvInt(l | r)
+        if strIs(ps, op, "^"):
+            return cvInt(l ^ r)
+        if strIs(ps, op, "<<") || strIs(ps, op, ">>"):
+            if r < 0 || r >= 64:
+                failPlain(ev, "invalid comptime shift", line, false)
+                return cvInt(0)
+            if strIs(ps, op, "<<"):
+                return cvInt(((l as u64) << (r as u64)) as i64)
+            return cvInt(l >> r)
+        return cvInt(checkedIntOp(ev, ps, l, r, op, line))
+
+    lf: f64 = asFloat(&left)
+    rf: f64 = asFloat(&right)
+    if strIs(ps, op, "+"):
+        return cvFloat(lf + rf)
+    if strIs(ps, op, "-"):
+        return cvFloat(lf - rf)
+    if strIs(ps, op, "*"):
+        return cvFloat(lf * rf)
+    if strIs(ps, op, "/"):
+        if rf == 0.0:
+            failPlain(ev, "Division by zero at comptime", line, true)
+            return cvInt(0)
+        return cvFloat(lf / rf)
+    if isEq:
+        return cvBool(lf == rf)
+    if isNe:
+        return cvBool(lf != rf)
+    if strIs(ps, op, "<"):
+        return cvBool(lf < rf)
+    if strIs(ps, op, ">"):
+        return cvBool(lf > rf)
+    if strIs(ps, op, "<="):
+        return cvBool(lf <= rf)
+    if strIs(ps, op, ">="):
+        return cvBool(lf >= rf)
+    failQuoted(ev, ps, "Unknown operator ", op, " at comptime (line ", line, ")")
+    return cvInt(0)
+
+# Evaluates a comptime declaration statement and records the constant (mirrors evaluateAndDeclare).
+evalAndDeclare(ps: &mut Parser, ev: &mut Evaluator, stmt: i32):
+    value: CValue = evalExpr(ps, ev, ps.nodes[stmt as usize].j)
+    if ev.failed:
+        return
+    name: i32 = ps.nodes[stmt as usize].s0
+    for k in 0..ev.names.len():
+        if strEq(ps, ev.names[k], name):
+            failQuoted(ev, ps, "Redeclaration of ", name, " in the same scope (line ", ps.nodes[stmt as usize].line, ")")
+            return
+    ev.names.push(name)
+    ev.vals.push(value)

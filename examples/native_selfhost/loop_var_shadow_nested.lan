@@ -1,0 +1,18 @@
+main() i32:
+    i: i32 = 100
+    t: i64 = 0
+    for i in 0..3:
+        for i in 0..4:
+            t += i as i64
+        t += i as i64
+    i != 100 -> return 1
+    t != 21 -> return 2
+    a: []i64 = []i64
+    a.push(7)
+    a.push(8)
+    k: i32 = 5
+    for k in a:
+        t += k
+    k != 5 -> return 3
+    t != 36 -> return 4
+    return 0
